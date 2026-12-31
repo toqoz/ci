@@ -99,6 +99,9 @@ type runner struct {
 	signals  chan os.Signal
 	// check runs after each step, or after all steps of a parallel group.
 	check func()
+	// abort is closed when a failure stops the run because of --fail-fast.
+	abort   chan struct{}
+	aborted bool
 	// report has a result for every step from the start, in config order.
 	report
 }
@@ -106,7 +109,7 @@ type runner struct {
 // runGroups runs the groups in order. It calls check whenever steps have
 // finished and no other step is running.
 func runGroups(groups []group, dir string, failFast bool, check func()) report {
-	r := &runner{dir: dir, failFast: failFast, check: check, signals: make(chan os.Signal, 2)}
+	r := &runner{dir: dir, failFast: failFast, check: check, signals: make(chan os.Signal, 2), abort: make(chan struct{})}
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		// Leave signals alone that the caller ignores, as nohup does.
 		if !signal.Ignored(sig) {
@@ -143,20 +146,29 @@ func runGroups(groups []group, dir string, failFast bool, check func()) report {
 
 // stopping reports whether no more steps may start.
 func (r *runner) stopping() bool {
-	return r.signal != 0 || r.failFast && r.count(passed)+r.count(notRun) < len(r.results)
+	return r.signal != 0 || r.aborted
+}
+
+// fail records that a step failed. With --fail-fast, it stops the others.
+func (r *runner) fail() {
+	// If a signal is already stopping the steps, leave them their grace period.
+	if r.failFast && !r.stopping() {
+		r.aborted = true
+		close(r.abort)
+	}
 }
 
 func (r *runner) title(i int) string {
 	return fmt.Sprintf("[%d/%d] %s", i+1, len(r.results), r.results[i].step.Name)
 }
 
-func (r *runner) printHeader(i int) {
-	fmt.Printf("==> %s\n", r.title(i))
+func (r *runner) header(i int) string {
+	return fmt.Sprintf("==> %s\n", r.title(i))
 }
 
-func (r *runner) printResult(i int) {
+func (r *runner) footer(i int) string {
 	res := r.results[i]
-	fmt.Printf("<== %s in %s\n\n", res.outcome(), formatDuration(res.elapsed))
+	return fmt.Sprintf("<== %s in %s\n\n", res.outcome(), formatDuration(res.elapsed))
 }
 
 // runSequential runs the steps from first up to end one after another. Their
@@ -170,10 +182,13 @@ func (r *runner) runSequential(first, end int) {
 		if r.stopping() {
 			return
 		}
-		r.printHeader(i)
+		fmt.Print(r.header(i))
 		p := startStep(r.results[i].step, r.dir, os.Stdout, os.Stderr)
-		r.results[i], r.signal = p.wait(r.signals)
-		r.printResult(i)
+		r.results[i], r.signal = p.wait(r.signals, nil, func() {})
+		if r.results[i].status != passed {
+			r.fail()
+		}
+		fmt.Print(r.footer(i))
 		r.check()
 	}
 }
@@ -245,8 +260,9 @@ func newCommand(s step, dir string) (*exec.Cmd, error) {
 }
 
 // wait waits until the step exits, reaches its timeout, or has to stop because
-// of a signal. It also returns the signal that arrived meanwhile, or 0.
-func (p *process) wait(signals <-chan os.Signal) (result, syscall.Signal) {
+// of a signal or abort. It calls onTimeout before it stops a step that reached
+// its timeout. It also returns the signal that arrived meanwhile, or 0.
+func (p *process) wait(signals <-chan os.Signal, abort <-chan struct{}, onTimeout func()) (result, syscall.Signal) {
 	finish := func(st status, detail string) result {
 		return result{step: p.step, status: st, elapsed: time.Since(p.started), detail: detail}
 	}
@@ -265,8 +281,12 @@ func (p *process) wait(signals <-chan os.Signal) (result, syscall.Signal) {
 		}
 		return finish(failed, describeExit(p.cmd.ProcessState)), 0
 	case <-expired:
+		onTimeout()
 		sig := stopGroup(p.cmd.Process.Pid, syscall.SIGTERM, p.exited, signals)
 		return finish(timedOut, "after "+p.step.Timeout.label), sig
+	case <-abort:
+		sig := stopGroup(p.cmd.Process.Pid, syscall.SIGTERM, p.exited, signals)
+		return finish(interrupted, ""), sig
 	case sig := <-signals:
 		stopGroup(p.cmd.Process.Pid, sig.(syscall.Signal), p.exited, signals)
 		return finish(interrupted, ""), sig.(syscall.Signal)

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -248,4 +250,116 @@ func TestProgressLineEscapesControlCharacters(t *testing.T) {
 		assert.OK(t, found)
 		assert.OK(t, !strings.ContainsAny(line, "\n\r\x1b"))
 	}
+}
+
+func TestParallelFailFastStopsOthersWhenTimeoutFires(t *testing.T) {
+	// Stubborn needs the whole grace period to stop after its timeout.
+	f := newFixture(t, `
+groups:
+  - name: Group
+    parallel: 3
+    steps:
+      - {name: Stubborn, run: trap '' TERM; sleep 60, timeout: 1s}
+      - {name: Slow, run: sleep 60}
+      - {name: Short, run: sleep 3}
+      - {name: Later, run: touch reached}
+`)
+	got := f.ci("--fail-fast")
+	assert.OK(t, got.code == 1)
+	assert.OK(t, !f.exists("reached"))
+	assert.OK(t, matches(`^  timeout +Stubborn .*  after 1s$`, got.stdout))
+	assert.OK(t, matches(`^  interrupted +Slow `, got.stdout))
+	assert.OK(t, matches(`^  interrupted +Short `, got.stdout))
+	assert.OK(t, matches(`^  not run +Later `, got.stdout))
+	// Slow stopped while Stubborn was still in its grace period.
+	slow, stubborn := strings.Index(got.stdout, "==> [2/4] Slow"), strings.Index(got.stdout, "==> [1/4] Stubborn")
+	assert.OK(t, slow >= 0 && slow < stubborn)
+}
+
+// startStalled starts ci with a stdout that nobody reads, and waits until the
+// output of the step Big fills it.
+func (f *fixture) startStalled(args ...string) (*exec.Cmd, *bufio.Reader) {
+	f.t.Helper()
+	cmd, _, _ := f.command(".", args...)
+	r, w, err := os.Pipe()
+	must(f.t, err)
+	f.t.Cleanup(func() { r.Close() })
+	cmd.Stdout = w
+	must(f.t, cmd.Start())
+	f.t.Cleanup(func() { cmd.Process.Kill() })
+	w.Close()
+	// ci is stuck in the middle of the block once its header has arrived.
+	stdout := bufio.NewReaderSize(r, 16)
+	for {
+		line, err := stdout.ReadString('\n')
+		must(f.t, err)
+		if strings.HasPrefix(line, "==> [1/") {
+			return cmd, stdout
+		}
+	}
+}
+
+// big writes more than a pipe can hold.
+const big = "head -c 1000000 /dev/zero | tr '\\0' x"
+
+func TestParallelFailFastWithStalledOutput(t *testing.T) {
+	f := newFixture(t, parallelConfig(3,
+		"Big", "wait_for pid; "+big,
+		"Slow", "echo $$ > pid.new; mv pid.new pid; exec sleep 60",
+		"Bad", "wait_for go; exit 7",
+		"Later", "touch later; wait_for never",
+		"Last", "touch reached"))
+	cmd, stdout := f.startStalled("--fail-fast")
+	assert.OK(t, eventually(func() bool { return f.exists("later") }))
+	f.write("go", "")
+	assert.OK(t, gone(f.pid()))
+
+	rest, err := io.ReadAll(stdout)
+	must(t, err)
+	cmd.Wait()
+	assert.OK(t, cmd.ProcessState.ExitCode() == 1)
+	assert.OK(t, !f.exists("reached"))
+	assert.OK(t, strings.Count(string(rest), "x") > 999_000)
+	assert.OK(t, matches(`^  passed +Big .*\n  interrupted +Slow .*\n  failed +Bad .*\n  interrupted +Later .*\n  not run +Last `, string(rest)))
+}
+
+func TestSignalWithStalledOutput(t *testing.T) {
+	config := parallelConfig(2,
+		"Big", "wait_for pid; "+big,
+		"Slow", "echo $$ > pid.new; mv pid.new pid; exec sleep 60",
+		"Later", "touch later; exec sleep 60",
+		"Last", "touch reached")
+
+	t.Run("once", func(t *testing.T) {
+		f := newFixture(t, config)
+		cmd, stdout := f.startStalled()
+		assert.OK(t, eventually(func() bool { return f.exists("later") }))
+		must(t, cmd.Process.Signal(syscall.SIGINT))
+		assert.OK(t, gone(f.pid()))
+		_, err := io.Copy(io.Discard, stdout)
+		must(t, err)
+		cmd.Wait()
+		assert.OK(t, cmd.ProcessState.ExitCode() == 130)
+		assert.OK(t, !f.exists("reached"))
+	})
+
+	t.Run("until ci exits", func(t *testing.T) {
+		f := newFixture(t, config)
+		cmd, _ := f.startStalled()
+		exited := make(chan struct{})
+		go func() {
+			cmd.Wait()
+			close(exited)
+		}()
+		assert.OK(t, eventually(func() bool {
+			cmd.Process.Signal(syscall.SIGINT)
+			select {
+			case <-exited:
+				return true
+			default:
+				return false
+			}
+		}))
+		assert.OK(t, gone(f.pid()))
+	})
 }
