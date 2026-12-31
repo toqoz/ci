@@ -5,9 +5,11 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"golang.org/x/term"
 )
@@ -167,10 +169,24 @@ func printOutput(file *os.File) {
 func printProgress(running []*job) {
 	var steps []string
 	for _, j := range running {
-		steps = append(steps, fmt.Sprintf("%s %ds", j.step.Name, int(time.Since(j.started).Seconds())))
+		steps = append(steps, fmt.Sprintf("%s %ds", escapeControl(string(j.step.Name)), int(time.Since(j.started).Seconds())))
 	}
 	// Turn off line wrapping meanwhile. A second row would not be cleared.
 	fmt.Printf("\r\x1b[K\x1b[?7lRunning: %s\x1b[?7h", strings.Join(steps, ", "))
+}
+
+// escapeControl replaces control characters, such as newlines, with Go escape
+// sequences. They would move the cursor away from the progress line.
+func escapeControl(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func clearProgress() {

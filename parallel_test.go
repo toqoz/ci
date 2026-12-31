@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -215,4 +217,35 @@ func TestSelectInParallelGroup(t *testing.T) {
 	got = f.ci("--group", "group")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, f.exists("b") && !f.exists("d"))
+}
+
+// inTerminal runs ci in a terminal and returns what it writes there.
+func (f *fixture) inTerminal() string {
+	f.t.Helper()
+	exe, err := os.Executable()
+	must(f.t, err)
+	args := []string{"-q", "-e", "-c", "exec '" + exe + "'", "/dev/null"}
+	if runtime.GOOS == "darwin" {
+		args = []string{"-q", "/dev/null", exe}
+	}
+	cmd := exec.Command("script", args...)
+	cmd.Dir = f.repo
+	cmd.Env = append(f.env, "TERM=xterm")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		f.t.Fatalf("script: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func TestProgressLineEscapesControlCharacters(t *testing.T) {
+	f := newFixture(t, parallelConfig(2, `"a\nb\r\e[2Jc"`, "sleep 1", "Other", "sleep 1"))
+	out := f.inTerminal()
+	assert.OK(t, strings.Contains(out, `Running: a\nb\r\x1b[2Jc 0s, Other 0s`))
+	// Line wrapping is off exactly while ci writes the progress line.
+	for _, rest := range strings.Split(out, "\x1b[?7l")[1:] {
+		line, _, found := strings.Cut(rest, "\x1b[?7h")
+		assert.OK(t, found)
+		assert.OK(t, !strings.ContainsAny(line, "\n\r\x1b"))
+	}
 }
