@@ -348,7 +348,18 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		os.Setenv(name, value)
 	}
 
-	tree, err := s.checkout(r.GitDir, r.Commit)
+	// Store each group at once, in case the runner is killed.
+	launched := func(g processGroup) {
+		r.Groups = slices.DeleteFunc(r.Groups, func(g processGroup) bool { return !g.exists() })
+		r.Groups = append(r.Groups, g)
+		if err := s.save(r); err != nil {
+			complain("cannot store the progress of run %d: %v", r.ID, err)
+		}
+	}
+	tree, err := s.checkout(ctx, r.GitDir, r.Commit, launched)
+	if sig, ok := context.Cause(ctx).(stopSignal); ok {
+		return 128 + int(sig), nil
+	}
 	if err != nil {
 		return 0, fmt.Errorf("cannot check out %.12s: %w", r.Commit, err)
 	}
@@ -367,7 +378,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		run.logs = append(run.logs, filepath.Join(s.runDir(r.ID), c.Log))
 	}
 	var saveErr error
-	run.launched = func(g processGroup) { r.Groups = append(r.Groups, g) }
+	run.launched = launched
 	run.changed = func(active []*activeCheck) {
 		// Forget groups early, because their IDs can be used again.
 		r.Groups = slices.DeleteFunc(r.Groups, func(g processGroup) bool { return !g.exists() })

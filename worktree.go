@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -32,10 +34,7 @@ func outputContext(ctx context.Context, dir, name string, args ...string) (strin
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
-			if message := strings.TrimSpace(string(exit.Stderr)); message != "" {
-				return "", errors.New(message)
-			}
-			return "", fmt.Errorf("%s: %w", name, err)
+			return "", commandError(name, err, string(exit.Stderr))
 		}
 		return "", err
 	}
@@ -66,22 +65,22 @@ func (s *store) worktreePath(gitDir string) string {
 	return filepath.Join(s.dir, "worktrees", fmt.Sprintf("%s-%.6x", name, sha256.Sum256([]byte(gitDir))))
 }
 
-// checkout puts the managed working tree of a repository at a commit and
-// returns its path. It keeps ignored files, such as build caches. Only the
-// runner calls it, so nothing else uses the working tree meanwhile.
-func (s *store) checkout(gitDir, commit string) (string, error) {
+// checkout puts the managed working tree of a repository and its submodules at a
+// commit and returns its path. It keeps ignored files, such as build caches. Only
+// the runner calls it, so nothing else uses the working tree meanwhile. launched
+// receives the process group of each command that changes the working tree.
+func (s *store) checkout(ctx context.Context, gitDir, commit string, launched func(processGroup)) (string, error) {
 	if _, err := output(gitDir, "git", "cat-file", "-e", commit+"^{commit}"); err != nil {
 		return "", err
 	}
 	path := s.worktreePath(gitDir)
-	// The hooks of the user are not meant for this working tree.
-	git := func(dir string, args ...string) error {
-		_, err := output(dir, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
-		return err
-	}
 	exists, intact, err := inspectWorktree(path, gitDir)
 	if err != nil {
 		return "", err
+	}
+	// The hooks of the user are not meant for this working tree.
+	git := func(dir string, args ...string) error {
+		return runGroup(ctx, launched, dir, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	}
 	update := func() error {
 		// The steps of the last run may have changed files.
@@ -90,33 +89,106 @@ func (s *store) checkout(gitDir, commit string) (string, error) {
 		}
 		return git(path, "clean", "--quiet", "-ffd")
 	}
-	if intact && update() == nil {
-		return path, nil
+	if !intact || update() != nil {
+		if err := context.Cause(ctx); err != nil {
+			return "", err
+		}
+		// It does not exist or is broken, for example because a step was killed
+		// while git had locked the index.
+		if exists {
+			// Move it first. If ci is killed meanwhile, a part of it would not
+			// look like a working tree of ci anymore.
+			old := path + ".old"
+			if err := os.RemoveAll(old); err != nil {
+				return "", err
+			}
+			if err := os.Rename(path, old); err != nil {
+				return "", err
+			}
+			if err := os.RemoveAll(old); err != nil {
+				return "", err
+			}
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return "", err
+		}
+		// --force replaces a registration that is left in the repository.
+		if err := git(gitDir, "worktree", "add", "--quiet", "--force", "--detach", path, commit); err != nil {
+			return "", err
+		}
 	}
-	// It does not exist or is broken, for example because a step was killed
-	// while git had locked the index. --force replaces a registration that is
-	// left in the repository.
-	if exists {
-		// Move it first. If ci is killed meanwhile, a part of it would not look
-		// like a working tree of ci anymore.
-		old := path + ".old"
-		if err := os.RemoveAll(old); err != nil {
-			return "", err
-		}
-		if err := os.Rename(path, old); err != nil {
-			return "", err
-		}
-		if err := os.RemoveAll(old); err != nil {
-			return "", err
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+
+	// A failure here can come from the network, so it is no reason to delete the
+	// working tree with its caches.
+	if err := removeSubmoduleLocks(path); err != nil {
 		return "", err
 	}
-	if err := git(gitDir, "worktree", "add", "--quiet", "--force", "--detach", path, commit); err != nil {
-		return "", err
+	if err := git(path, "submodule", "--quiet", "update", "--init", "--recursive", "--force"); err != nil {
+		return "", fmt.Errorf("cannot update the submodules: %w", err)
+	}
+	if err := git(path, "submodule", "--quiet", "foreach", "--recursive", "git clean --quiet -ffd"); err != nil {
+		return "", fmt.Errorf("cannot clean the submodules: %w", err)
 	}
 	return path, nil
+}
+
+// removeSubmoduleLocks deletes the lock files that a killed git left in the
+// repositories of the submodules. No process of an earlier run exists anymore.
+// These repositories belong only to the managed working tree.
+func removeSubmoduleLocks(tree string) error {
+	admin, err := output(tree, "git", "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(filepath.Join(admin, "modules"), func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil // There are no submodules.
+		case err != nil:
+			return err
+		case entry.IsDir() && entry.Name() == "objects":
+			return filepath.SkipDir
+		case entry.Type().IsRegular() && strings.HasSuffix(path, ".lock"):
+			return os.Remove(path)
+		}
+		return nil
+	})
+}
+
+// runGroup runs a command in its own process group and reports the group to
+// launched. When ctx ends, it stops the whole group.
+func runGroup(ctx context.Context, launched func(processGroup), dir, name string, args ...string) error {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// git deletes its lock files and incomplete clones on SIGTERM.
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = stopGrace
+	started := time.Now()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	launched(processGroup{cmd.Process.Pid, started})
+	err := cmd.Wait()
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return commandError(name, err, stderr.String())
+}
+
+// commandError returns what a command wrote to stderr as the error, if it wrote
+// anything and failed.
+func commandError(name string, err error, stderr string) error {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return err
+	}
+	if message := strings.TrimSpace(stderr); message != "" {
+		return errors.New(message)
+	}
+	return fmt.Errorf("%s: %w", name, err)
 }
 
 // inspectWorktree looks at the path of a managed working tree without following

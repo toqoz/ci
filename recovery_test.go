@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -289,4 +290,147 @@ func TestReportsEnvironmentThatCannotBeDeleted(t *testing.T) {
 	must(t, s.end(r, 0))
 	assert.OK(t, len(r.Problems) == 1 && strings.Contains(r.Problems[0], envName))
 	assert.OK(t, r.State == finished)
+}
+
+// newSubmoduleFixture returns a repository with the submodule lib, which has the
+// submodule nested. It also returns the repository of lib.
+func newSubmoduleFixture(t *testing.T, script string) (f, lib *fixture) {
+	t.Helper()
+	nested := newFixture(t, "")
+	nested.write(".gitignore", "cache\n")
+	nested.write("file", "nested 1")
+	nested.commit()
+	f, lib = newFixture(t, oneStep("Step", "run: |\n  "+script)), newFixture(t, "")
+	for _, x := range []*fixture{f, lib} {
+		x.setenv("GIT_ALLOW_PROTOCOL", "file") // Off by default for submodules.
+	}
+	lib.write(".gitignore", "cache\n")
+	lib.write("file", "lib 1")
+	lib.git("submodule", "--quiet", "add", nested.repo, "nested")
+	lib.commit()
+	f.git("submodule", "--quiet", "add", lib.repo, "lib")
+	f.git("submodule", "--quiet", "update", "--init", "--recursive")
+	f.commit()
+	return f, lib
+}
+
+func (f *fixture) readTree(name string) string {
+	f.t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.tree(), name))
+	must(f.t, err)
+	return string(data)
+}
+
+func TestSubmodules(t *testing.T) {
+	// The step fails if it finds anything that an earlier run has left, except
+	// ignored files.
+	f, lib := newSubmoduleFixture(t, `cat lib/file lib/nested/file
+  for dir in . lib lib/nested; do test -z "$(git -C $dir status --porcelain --ignore-submodules=none)"; done
+  for dir in lib lib/nested; do
+    echo run >> $dir/cache; echo changed > $dir/file; touch $dir/untracked; mkdir $dir/dir; touch $dir/dir/file
+  done
+  git -C lib -c user.name=T -c user.email=t@example.com commit -qam Moved`)
+	for range 2 {
+		got := f.run("--no-signoff")
+		assert.OK(t, got.code == 0)
+		assert.OK(t, strings.Contains(got.stdout, "lib 1nested 1"))
+	}
+	assert.OK(t, f.readTree("lib/cache") == "run\nrun\n")
+	assert.OK(t, f.readTree("lib/nested/cache") == "run\nrun\n")
+
+	// Another commit of the repository has another commit of the submodule.
+	first := f.git("rev-parse", "HEAD")
+	lib.write("file", "lib 2")
+	lib.commit()
+	f.git("-C", "lib", "pull", "-q", "origin", "main")
+	got := f.run("--no-signoff")
+	assert.OK(t, got.code == 0)
+	assert.OK(t, strings.Contains(got.stdout, "lib 2nested 1"))
+	f.git("checkout", "-q", "--detach", first)
+	f.git("submodule", "--quiet", "update", "--recursive")
+	assert.OK(t, strings.Contains(f.run("--no-signoff").stdout, "lib 1nested 1"))
+
+	// The submodule disappears together with its files.
+	f.git("rm", "-q", "lib")
+	f.write("ci.yaml", oneStep("Step", "run: test ! -e lib"))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+}
+
+func TestSubmoduleChangesPreventSignoff(t *testing.T) {
+	for script, want := range map[string]int{"touch lib/nested/new": 1, "touch lib/nested/cache": 0} {
+		f, _ := newSubmoduleFixture(t, script)
+		f.fakeGH(f.repo) // Every commit counts as pushed.
+		got := f.run("--signoff")
+		assert.OK(t, got.code == want)
+		assert.OK(t, strings.Contains(got.stderr, "the steps left uncommitted or untracked changes") == (want == 1))
+	}
+}
+
+func TestSubmoduleThatCannotBeUpdated(t *testing.T) {
+	f, lib := newSubmoduleFixture(t, "mkdir -p lib/cache; touch reached")
+	assert.OK(t, f.run("--no-signoff").code == 0)
+
+	// The commit exists only in the working tree of the user.
+	good := f.git("rev-parse", "HEAD")
+	f.git("-C", "lib", "commit", "-q", "--allow-empty", "-m", "Local")
+	commit := f.git("-C", "lib", "rev-parse", "HEAD")
+	got := f.run()
+	assert.OK(t, got.code == 1)
+	assert.OK(t, matches(`^  not run +Step +-$`, got.stdout))
+	assert.OK(t, strings.Contains(got.stderr, ": cannot update the submodules: ") && strings.Contains(got.stderr, commit))
+	assert.OK(t, !f.exists("reached"))
+
+	// The failure has not deleted any caches, and a push is enough to go on.
+	f.git("-C", "lib", "push", "-q", lib.repo, "HEAD:refs/heads/pushed")
+	assert.OK(t, f.exists("lib/cache"))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+
+	// A killed git leaves a lock.
+	dir, err := output(filepath.Join(f.tree(), "lib"), "git", "rev-parse", "--absolute-git-dir")
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(dir, "index.lock"), nil, 0o644))
+	f.git("checkout", "-q", "--detach", good)
+	f.git("submodule", "--quiet", "update")
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	assert.OK(t, f.exists("lib/cache"))
+}
+
+func TestStopsSubmoduleUpdate(t *testing.T) {
+	for _, how := range []string{"cancel", "kill the runner"} {
+		t.Run(how, func(t *testing.T) {
+			f, _ := newSubmoduleFixture(t, "echo reached")
+			// A server that never answers.
+			marker := filepath.Join(t.TempDir(), "started")
+			f.setenv("GIT_SSH_COMMAND", "echo $$ > '"+marker+"'; sleep 60; :")
+			f.setenv("GIT_ALLOW_PROTOCOL", "file:ssh")
+			f.git("config", "-f", ".gitmodules", "submodule.lib.url", "ssh://host.invalid/lib")
+			f.git("config", "submodule.lib.url", "ssh://host.invalid/lib")
+			f.commit()
+			id := f.enqueue()
+			var pid int
+			assert.Require(t, eventually(func() bool {
+				data, _ := os.ReadFile(marker)
+				n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+				pid = n
+				return err == nil
+			}))
+			want := 143
+			if how == "cancel" {
+				assert.OK(t, f.ci("cancel", id).code == 0)
+			} else {
+				want = 137
+				out, err := output("/", "pgrep", "-f", os.Args[0]+" "+runnerCommand)
+				must(t, err)
+				for _, line := range strings.Fields(out) {
+					runner, err := strconv.Atoi(line)
+					must(t, err)
+					must(t, syscall.Kill(runner, syscall.SIGKILL))
+				}
+			}
+			got := f.ci("wait", id)
+			assert.OK(t, got.code == want)
+			assert.OK(t, gone(pid))
+			assert.OK(t, f.ci("logs", id).stdout == "")
+		})
+	}
 }

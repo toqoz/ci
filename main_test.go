@@ -762,22 +762,29 @@ type signoffFixture struct {
 func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	t.Helper()
 	f := &signoffFixture{fixture: newFixture(t, config)}
-	bin := t.TempDir()
-	f.log = filepath.Join(bin, "gh.log")
-	must(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o755))
-	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	f.setenv("GH_LOG", f.log)
-	f.setenv("GH_FAIL", "no request")
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	f.log = f.fakeGH(origin)
 	f.setenv("STEP_A", "true")
 	f.setenv("STEP_B", "true")
 
-	origin := filepath.Join(bin, "origin.git")
-	f.setenv("GH_ORIGIN", origin)
 	f.git("init", "-q", "--bare", origin)
 	f.git("remote", "add", "origin", origin)
 	f.git("commit", "-q", "--allow-empty", "-m", "Second")
 	f.git("push", "-q", "origin", "main")
 	return f
+}
+
+// fakeGH puts the fake gh on the PATH and returns the path of its log.
+func (f *fixture) fakeGH(origin string) string {
+	f.t.Helper()
+	bin := f.t.TempDir()
+	log := filepath.Join(bin, "gh.log")
+	must(f.t, os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o755))
+	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.setenv("GH_LOG", log)
+	f.setenv("GH_FAIL", "no request")
+	f.setenv("GH_ORIGIN", origin)
+	return log
 }
 
 // contexts returns the contexts of the status requests in order.

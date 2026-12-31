@@ -11,7 +11,7 @@ It is a single executable that works with any language or framework, because eac
 
 - It does not isolate checks. They run directly on your machine, with your tools and your environment variables. The checks of a run share one working tree.
 - It does not run uncommitted changes. It runs a commit, in a working tree of its own.
-- It does not install dependencies or copy ignored files, such as `node_modules` or `.env`, from your working tree. It does not check out submodules. If a check needs any of these, add a step.
+- It does not copy ignored files, such as `.env` or `node_modules`, from your working tree, and it does not install dependencies. See [Ignored files](#ignored-files).
 - It does not run anything on other machines, or anything that is not in the queue. The queue has no priorities.
 - It does not set `CI` or any other environment variable. If a step needs one, set it in `env`.
 
@@ -220,8 +220,22 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 `ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.
 
 Each repository has one such working tree, which `ci` creates with `git worktree add`. It appears in `git worktree list`.
-Before each run, `ci` checks out the commit there, without git hooks, and deletes untracked files. It keeps ignored files, so build caches survive from one run to the next.
+Before each run, `ci` checks out the commit there, without git hooks, and deletes untracked files.
 `ci` never changes files in your own working tree. If something that `ci` did not create is at the path of the managed one, such as a symlink, the run fails and `ci` leaves it alone.
+
+#### Submodules
+
+After each checkout, `ci` runs `git submodule update --init --recursive`, so that submodules are at the commits that the queued commit names. It also deletes changes and untracked files in them, and keeps ignored files.
+The first run clones each submodule into the managed working tree. If a submodule cannot be updated, for example because its commit is not pushed, the run fails and `ci wait` prints the reason.
+As always, git adds the URL of each submodule to the configuration of your repository. It does not change a URL that is already there. If the URL in `.gitmodules` changes later, run `git submodule sync`.
+
+#### Ignored files
+
+- **`ci` never copies ignored files from your working tree.** If a check needs a file such as `.env`, or dependencies such as `node_modules`, create them in a step of that check.
+- **Ignored files that a run creates are still there in the next run of the repository,** even if it runs another commit. This keeps build caches and installed dependencies, but a step must be able to deal with old ones. For example, run `npm ci` in each run instead of only when `node_modules` is missing.
+
+#### Delete a managed working tree
+
 `ci` does not delete these working trees. To delete one, run `git worktree remove --force PATH` while no run of the repository is in the queue. The next run creates it again.
 
 ## Sign off a commit
