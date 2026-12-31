@@ -276,6 +276,19 @@ groups:
 	assert.OK(t, slow >= 0 && slow < stubborn)
 }
 
+// startWithPipe starts cmd and returns the end of the pipe that reads its stdout.
+func (f *fixture) startWithPipe(cmd *exec.Cmd) *os.File {
+	f.t.Helper()
+	r, w, err := os.Pipe()
+	must(f.t, err)
+	f.t.Cleanup(func() { r.Close() })
+	cmd.Stdout = w
+	must(f.t, cmd.Start())
+	f.t.Cleanup(func() { cmd.Process.Kill() })
+	w.Close()
+	return r
+}
+
 // startStalled starts ci with a stdout that nobody reads, and waits until the
 // output of the step Big fills it.
 func (f *fixture) startStalled(args ...string) (*exec.Cmd, *bufio.Reader) {
@@ -287,13 +300,7 @@ func (f *fixture) startStalled(args ...string) (*exec.Cmd, *bufio.Reader) {
 // stall starts cmd as startStalled does.
 func (f *fixture) stall(cmd *exec.Cmd) *bufio.Reader {
 	f.t.Helper()
-	r, w, err := os.Pipe()
-	must(f.t, err)
-	f.t.Cleanup(func() { r.Close() })
-	cmd.Stdout = w
-	must(f.t, cmd.Start())
-	f.t.Cleanup(func() { cmd.Process.Kill() })
-	w.Close()
+	r := f.startWithPipe(cmd)
 	// ci is stuck in the middle of the block once its header has arrived.
 	stdout := bufio.NewReaderSize(r, 16)
 	for {
@@ -459,4 +466,72 @@ func TestSignoffChecksAfterOutputAndPushCheck(t *testing.T) {
 		assert.OK(t, got.stderr == want)
 		assert.OK(t, f.request() == nil)
 	})
+}
+
+func TestClosedStdoutStopsParallelGroup(t *testing.T) {
+	const slow = "echo $$ > pid.new; mv pid.new pid; exec sleep 60"
+	for name, script := range map[string]string{
+		"before a block": "wait_for pid go; echo hi",
+		"in a block":     "wait_for pid; " + big,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, parallelConfig(2, "First", script, "Slow", slow, "Later", "wait_for never")+
+				"  - {name: Next, steps: [{name: Other, run: touch reached}]}\n")
+			tmp := t.TempDir()
+			f.setenv("TMPDIR", tmp)
+			cmd, _, stderr := f.command(".")
+			r := f.startWithPipe(cmd)
+			assert.OK(t, eventually(func() bool { return f.exists("pid") }))
+			if name == "in a block" {
+				time.Sleep(time.Second) // Let the block fill the pipe.
+			}
+			r.Close()
+			f.write("go", "")
+			cmd.Wait()
+			assert.OK(t, cmd.ProcessState.ExitCode() == 128+int(syscall.SIGPIPE))
+			assert.OK(t, stderr.String() == "")
+			assert.OK(t, gone(f.pid()))
+			assert.OK(t, !f.exists("reached"))
+			assert.OK(t, isEmpty(t, tmp))
+		})
+	}
+}
+
+func TestClosedStdoutStopsSequentialGroup(t *testing.T) {
+	f := newFixture(t, parallelConfig(1, "First", "touch ready; wait_for go", "Later", "touch reached"))
+	cmd, _, _ := f.command(".")
+	r := f.startWithPipe(cmd)
+	assert.OK(t, eventually(func() bool { return f.exists("ready") }))
+	r.Close()
+	f.write("go", "")
+	cmd.Wait()
+	assert.OK(t, cmd.ProcessState.ExitCode() == 128+int(syscall.SIGPIPE))
+	assert.OK(t, !f.exists("reached"))
+}
+
+func TestStepsDoNotIgnoreSIGPIPE(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		f := newFixture(t, parallelConfig(limit, "Pipe", "kill -PIPE $$; echo reached"))
+		got := f.ci()
+		assert.OK(t, got.code == 1)
+		assert.OK(t, matches(`^  failed +Pipe .*  signal: broken pipe$`, got.stdout))
+	}
+}
+
+func TestFullStdoutStopsRun(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skip("this system has no /dev/full")
+	}
+	defer full.Close()
+	for _, limit := range []int{1, 2} {
+		f := newFixture(t, parallelConfig(limit, "A", "sleep 1")+
+			"  - {name: Next, steps: [{name: Other, run: touch reached}]}\n")
+		cmd, _, stderr := f.command(".")
+		cmd.Stdout = full
+		cmd.Run()
+		assert.OK(t, cmd.ProcessState.ExitCode() == 1)
+		assert.OK(t, strings.Contains(stderr.String(), "ci: cannot write the output: "))
+		assert.OK(t, !f.exists("reached"))
+	}
 }

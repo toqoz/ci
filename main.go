@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const usage = `Usage: ci [options]
@@ -128,9 +129,18 @@ func run(args []string) int {
 	}
 
 	report := runGroups(groups, conf.dir, opts.failFast, check)
-	report.print()
+	if report.writeErr == nil {
+		report.writeErr = report.print()
+	}
 	if report.signal != 0 {
 		return 128 + int(report.signal)
+	}
+	if errors.Is(report.writeErr, syscall.EPIPE) {
+		return 128 + int(syscall.SIGPIPE)
+	}
+	if report.writeErr != nil {
+		complain("cannot write the output: %v", report.writeErr)
+		return exitFailed
 	}
 	if !report.passed() {
 		if signoff {

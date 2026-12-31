@@ -43,6 +43,8 @@ type report struct {
 	elapsed time.Duration
 	// signal is the signal that stopped the run, or 0.
 	signal syscall.Signal
+	// writeErr is the error that kept ci from writing to stdout, or nil.
+	writeErr error
 }
 
 func (r report) count(s status) int {
@@ -59,8 +61,9 @@ func (r report) passed() bool {
 	return r.count(passed) == len(r.results)
 }
 
-func (r report) print() {
-	fmt.Println("Summary")
+func (r report) print() error {
+	out := &stdout{}
+	fmt.Fprintln(out, "Summary")
 	width := 0
 	for _, result := range r.results {
 		width = max(width, len([]rune(result.step.Name)))
@@ -73,15 +76,30 @@ func (r report) print() {
 		}
 		line := fmt.Sprintf("  %-11s  %-*s  %8s  %s",
 			result.status, width, result.step.Name, elapsed, result.detail)
-		fmt.Println(strings.TrimRight(line, " "))
+		fmt.Fprintln(out, strings.TrimRight(line, " "))
 		if result.status == failed || result.status == timedOut {
 			failures = append(failures, string(result.step.Name))
 		}
 	}
 	if len(failures) > 0 {
-		fmt.Println("Failed:", strings.Join(failures, ", "))
+		fmt.Fprintln(out, "Failed:", strings.Join(failures, ", "))
 	}
-	fmt.Printf("%d/%d passed in %s\n", r.count(passed), len(r.results), formatDuration(r.elapsed))
+	fmt.Fprintf(out, "%d/%d passed in %s\n", r.count(passed), len(r.results), formatDuration(r.elapsed))
+	return out.err
+}
+
+// stdout writes to os.Stdout until a write fails. It keeps the error.
+type stdout struct {
+	err error
+}
+
+func (s *stdout) Write(data []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	n, err := os.Stdout.Write(data)
+	s.err = err
+	return n, err
 }
 
 func formatDuration(d time.Duration) string {
@@ -99,7 +117,7 @@ type runner struct {
 	signals  chan os.Signal
 	// check runs before and after each step or parallel group.
 	check func()
-	// abort is closed when a failure stops the run because of --fail-fast.
+	// abort is closed when --fail-fast or a failed write stops the run.
 	abort   chan struct{}
 	aborted bool
 	// report has a result for every step from the start, in config order.
@@ -116,6 +134,13 @@ func runGroups(groups []group, dir string, failFast bool, check func()) report {
 			signal.Notify(r.signals, sig)
 		}
 	}
+	// Without this, a write to a closed pipe ends ci and leaves the steps
+	// running. The write returns an error instead. Do not ignore the signal,
+	// because the steps would inherit that.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
+
 	for _, g := range groups {
 		for _, s := range g.Steps {
 			r.results = append(r.results, result{step: s, status: notRun})
@@ -151,8 +176,21 @@ func (r *runner) stopping() bool {
 
 // fail records that a step failed. With --fail-fast, it stops the others.
 func (r *runner) fail() {
+	if r.failFast {
+		r.stop()
+	}
+}
+
+// failWrite records that ci cannot write to stdout and stops the run.
+func (r *runner) failWrite(err error) {
+	r.writeErr = err
+	r.stop()
+}
+
+// stop stops the running steps and keeps others from starting.
+func (r *runner) stop() {
 	// If a signal is already stopping the steps, leave them their grace period.
-	if r.failFast && !r.stopping() {
+	if !r.stopping() {
 		r.aborted = true
 		close(r.abort)
 	}
@@ -182,7 +220,10 @@ func (r *runner) runSequential(first, end int) {
 		if r.stopping() {
 			return
 		}
-		fmt.Print(r.header(i))
+		if _, err := fmt.Print(r.header(i)); err != nil {
+			r.failWrite(err)
+			return
+		}
 		// Printing can take any amount of time, so check on both sides of it.
 		r.check()
 		p := startStep(r.results[i].step, r.dir, os.Stdout, os.Stderr)
@@ -191,7 +232,9 @@ func (r *runner) runSequential(first, end int) {
 		if r.results[i].status != passed {
 			r.fail()
 		}
-		fmt.Print(r.footer(i))
+		if _, err := fmt.Print(r.footer(i)); err != nil {
+			r.failWrite(err)
+		}
 	}
 }
 

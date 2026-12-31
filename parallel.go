@@ -93,6 +93,9 @@ func (r *runner) runParallel(first, end, limit int) {
 		case sig := <-r.signals:
 			interrupt(sig.(syscall.Signal))
 			continue
+		case err := <-out.failed:
+			r.failWrite(err)
+			continue
 		default:
 		}
 		if next < end && len(running) < limit && !r.stopping() {
@@ -120,6 +123,8 @@ func (r *runner) runParallel(first, end, limit int) {
 			handle(e)
 		case sig := <-r.signals:
 			interrupt(sig.(syscall.Signal))
+		case err := <-out.failed:
+			r.failWrite(err)
 		case <-tick:
 		}
 	}
@@ -131,7 +136,13 @@ func (r *runner) runParallel(first, end, limit int) {
 	flushed := out.close()
 	for {
 		select {
+		case err := <-out.failed:
+			r.failWrite(err)
 		case <-flushed:
+			// The last write may have failed just now.
+			if out.stdout.err != nil {
+				r.failWrite(out.stdout.err)
+			}
 			return
 		case sig := <-r.signals:
 			if r.signal != 0 {
@@ -164,7 +175,7 @@ func (r *runner) startJob(i int, dir string) *job {
 
 // printOutput copies the file to stdout, ends it with a newline, and deletes
 // the file.
-func printOutput(path string) {
+func (p *printer) printOutput(path string) {
 	defer os.Remove(path)
 	file, err := os.Open(path)
 	if err != nil {
@@ -182,12 +193,12 @@ func printOutput(path string) {
 		return
 	}
 	// Background processes can still write, so stop at the current size.
-	if _, err := io.CopyN(os.Stdout, file, size); err != nil {
-		complain("cannot print the output of the step: %v", err)
+	if _, err := io.CopyN(p.stdout, file, size); err != nil && p.stdout.err == nil {
+		complain("cannot read the output of the step: %v", err)
 	}
 	last := make([]byte, 1)
 	if _, err := file.ReadAt(last, size-1); err == nil && last[0] != '\n' {
-		fmt.Println()
+		fmt.Fprintln(p.stdout)
 	}
 }
 
@@ -197,6 +208,11 @@ type printer struct {
 	isTerminal bool
 	messages   chan message
 	done       chan struct{}
+	// failed receives the error of the first write that fails. Later messages
+	// are dropped.
+	failed chan error
+	// stdout belongs to the goroutine until done is closed.
+	stdout *stdout
 }
 
 type message struct {
@@ -214,6 +230,8 @@ func newPrinter(steps int) *printer {
 		// progress line.
 		messages: make(chan message, 2*steps+1),
 		done:     make(chan struct{}),
+		failed:   make(chan error, 1),
+		stdout:   &stdout{},
 	}
 	go func() {
 		defer close(p.done)
@@ -226,17 +244,25 @@ func newPrinter(steps int) *printer {
 }
 
 func (p *printer) print(m message) {
+	if p.stdout.err != nil {
+		return
+	}
+	defer func() {
+		if p.stdout.err != nil {
+			p.failed <- p.stdout.err
+		}
+	}()
 	if p.isTerminal {
-		fmt.Print("\r\x1b[K")
+		fmt.Fprint(p.stdout, "\r\x1b[K")
 	}
-	fmt.Print(m.header)
+	fmt.Fprint(p.stdout, m.header)
 	if m.output != "" {
-		printOutput(m.output)
+		p.printOutput(m.output)
 	}
-	fmt.Print(m.footer)
+	fmt.Fprint(p.stdout, m.footer)
 	if p.isTerminal && m.progress != "" {
 		// Turn off line wrapping meanwhile. A second row would not be cleared.
-		fmt.Printf("\x1b[?7l%s\x1b[?7h", m.progress)
+		fmt.Fprintf(p.stdout, "\x1b[?7l%s\x1b[?7h", m.progress)
 	}
 }
 

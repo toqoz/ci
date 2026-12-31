@@ -146,6 +146,8 @@ Failed: web tests
 Ctrl-C stops the running steps, skips the rest, and prints the summary.
 If a step does not exit within 5 seconds, `ci` kills it. A second Ctrl-C kills it immediately.
 
+If the program that reads the output exits, as in `ci | head`, `ci` stops the running steps the next time it prints something and exits with 141.
+
 ## Sign off a commit
 
 ```sh
