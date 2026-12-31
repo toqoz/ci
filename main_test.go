@@ -51,6 +51,8 @@ func newFixture(t *testing.T, config string) *fixture {
 		}
 	}
 	f.setenv("CI_TEST_RUN_MAIN", "1")
+	// With -race, every process would otherwise sleep for a second at its end.
+	f.setenv("GORACE", "atexit_sleep_ms=0")
 	f.setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	f.setenv("GIT_CONFIG_NOSYSTEM", "1")
 	f.git("init", "-q", "-b", "main")
