@@ -397,18 +397,15 @@ func validateSteps(steps []step) error {
 	return nil
 }
 
-// selectChecks returns the named checks, and the steps with any of the step
-// names. The steps stay in their checks. Checks without such a step are left
-// out.
+// selectChecks returns the checks with any of the check names, and in them the
+// steps with any of the step names. An empty list of names matches everything.
+// Checks without a matching step are left out.
 func selectChecks(checks []check, checkNames, stepNames []string) ([]check, error) {
-	if len(checkNames) == 0 && len(stepNames) == 0 {
-		return checks, nil
-	}
 	foundChecks := make([]bool, len(checkNames))
 	foundSteps := make([]bool, len(stepNames))
 	// match marks every wanted name that equals name.
 	match := func(name text, wanted []string, found []bool) bool {
-		matched := false
+		matched := len(wanted) == 0
 		for i, want := range wanted {
 			if name.matches(text(want)) {
 				found[i], matched = true, true
@@ -418,10 +415,12 @@ func selectChecks(checks []check, checkNames, stepNames []string) ([]check, erro
 	}
 	var result []check
 	for _, c := range checks {
-		wholeCheck := match(c.Name.text, checkNames, foundChecks)
+		if !match(c.Name.text, checkNames, foundChecks) {
+			continue
+		}
 		var steps []step
 		for _, s := range c.Steps {
-			if match(s.Name, stepNames, foundSteps) || wholeCheck {
+			if match(s.Name, stepNames, foundSteps) {
 				steps = append(steps, s)
 			}
 		}
@@ -434,6 +433,9 @@ func selectChecks(checks []check, checkNames, stepNames []string) ([]check, erro
 		return nil, fmt.Errorf("no check named %q (see ci --list)", checkNames[i])
 	}
 	if i := slices.Index(foundSteps, false); i >= 0 {
+		if len(checkNames) > 0 {
+			return nil, fmt.Errorf("no step named %q in the selected checks (see ci --list)", stepNames[i])
+		}
 		return nil, fmt.Errorf("no step named %q (see ci --list)", stepNames[i])
 	}
 	return result, nil

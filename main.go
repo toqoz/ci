@@ -20,8 +20,8 @@ const usage = `Usage: ci [options]
 Run the checks in ci.yaml in parallel and sign off the ones that pass.
 
 Options:
-  --check NAME    run this check (repeatable)
-  --step NAME     run the steps with this name, without signoff (repeatable)
+  --check NAME    run only this check (repeatable)
+  --step NAME     run only the steps with this name, without signoff (repeatable)
   --fail-fast     stop at the first failure
   --list          list the checks and exit
   --config PATH   read this file instead of ci.yaml

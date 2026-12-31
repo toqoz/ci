@@ -268,7 +268,7 @@ func TestSignalStopsParallelChecks(t *testing.T) {
 
 func TestSelectInParallel(t *testing.T) {
 	f := newFixture(t, parallelConfig(2, "A", "touch a", "B", "touch b", "C", "touch c"))
-	got := f.ci("--step", "a", "--check", "C")
+	got := f.ci("--check", "a", "--check", "C")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, f.exists("a") && !f.exists("b") && f.exists("c"))
 	assert.OK(t, strings.Contains(got.stdout, "\n2/2 checks passed in "))

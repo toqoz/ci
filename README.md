@@ -136,8 +136,8 @@ A failed step does not stop the other steps or checks unless you pass `--fail-fa
 
 | Option | Meaning |
 | --- | --- |
-| `--check NAME` | Run this check. Repeatable. |
-| `--step NAME` | Run the steps with this name, in every check that has one. Repeatable. A run with this option does not sign off. |
+| `--check NAME` | Run only this check. Repeatable. |
+| `--step NAME` | Run only the steps with this name, in every selected check that has one. Repeatable. A run with this option does not sign off. |
 | `--fail-fast` | Stop at the first failure. No other step or check starts, and running ones are stopped and count as interrupted. |
 | `--list` | List the checks with their groups and steps, and exit. |
 | `--config PATH` | Read this file instead. Steps run in its directory, and signoff applies to the repository that contains it. |
@@ -145,8 +145,9 @@ A failed step does not stop the other steps or checks unless you pass `--fail-fa
 | `--no-signoff` | Do not sign off any check. |
 
 `--check` and `--step` match the whole name and ignore case.
-If you pass both, `ci` runs every step that matches either one.
-A name that matches nothing is an error.
+If you repeat an option, `ci` runs everything that matches any of its names.
+If you pass both options, `ci` runs only the steps that match both. For example, `ci --check ios --step test` runs the step `test` of the check `ios`.
+A check name that matches nothing is an error, and so is a step name that matches nothing in the selected checks.
 
 The output ends with a summary:
 

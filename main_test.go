@@ -466,7 +466,10 @@ checks:
 		{[]string{"--step", "UNIT"}, web + unit + server},
 		{[]string{"--check", "web"}, web + unit + slow},
 		{[]string{"--check", "server", "--check", "STYLE"}, style + server},
-		{[]string{"--step", "unit", "--check", "style"}, style + web + unit + server},
+		{[]string{"--step", "unit", "--check", "server"}, server},
+		{[]string{"--step", "unit", "--step", "unit slow", "--check", "web"}, web + unit + slow},
+		{[]string{"--step", "unit", "--check", "web", "--check", "server"}, web + unit + server},
+		{[]string{"--step", "unit", "--check", "web", "--check", "style"}, web + unit},
 		{[]string{"--step", "unit slow", "--step", "lint"}, style + web + slow},
 	} {
 		t.Run(strings.Join(c.args, " "), func(t *testing.T) {
@@ -481,6 +484,9 @@ checks:
 		{"--check", "slow"},
 		{"--check", ""},
 		{"--step", "Unit", "--step", "x"},
+		{"--check", "Style", "--step", "Unit"},
+		{"--check", "Server", "--step", "Unit", "--step", "Lint"},
+		{"--check", "x", "--step", "Unit"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			got := f.ci(args...)
@@ -828,7 +834,7 @@ func TestSignoffPerCheck(t *testing.T) {
 		"check and step": {
 			args:   []string{"--check", "web", "--step", "test", "--signoff"},
 			code:   1,
-			stderr: `ci: no signoff for "web", "my server": --step selects only some of the steps` + "\n",
+			stderr: `ci: no signoff for "web": --step selects only some of the steps` + "\n",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
