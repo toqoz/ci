@@ -1,15 +1,13 @@
 {
   description = "Run the steps in ci.toml in order and sign off the commit";
 
-  # 26.05 is the last nixpkgs release that supports x86_64-darwin.
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs =
     { self, nixpkgs }:
     let
       systems = [
         "aarch64-darwin"
-        "x86_64-darwin"
         "x86_64-linux"
         "aarch64-linux"
       ];
