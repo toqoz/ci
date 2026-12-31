@@ -4,13 +4,12 @@
 Steps run one after another, unless you let a group run several at the same time.
 If every step passes, it can set a commit status on `HEAD` so that a pull request shows the result.
 
-It follows two existing tools: `bin/ci` in Rails 8.1, and [gh-signoff](https://redirect.github.com/basecamp/gh-signoff).
-Unlike `bin/ci`, it reads a YAML file and does not depend on a language or framework.
+It is a single executable that works with any language or framework, because each step is a command.
 
 ## What it does not do
 
 - It does not isolate steps. They run directly on your machine, with your tools and your environment variables.
-- It does not run steps on other machines.
+- It does not run groups in parallel, or steps on other machines. Only steps in the same group can run at the same time.
 - It does not set `CI` or any other environment variable. If a step needs one, set it in `env`.
 
 ## Install
@@ -174,6 +173,16 @@ In both cases, `ci` exits with 1 if the request that sets the status fails.
 
 `ci` checks the working tree and `HEAD` before the run and after each step. For a parallel group, it checks once after all steps of the group finish.
 Do not edit files during a run. `ci` does not see an edit that is undone before the next check.
+
+### Use it with gh-signoff
+
+By default, `ci` sets the same status as `gh signoff` from [gh-signoff](https://redirect.github.com/basecamp/gh-signoff): `success`, with the name `signoff`.
+A ruleset or branch protection that `gh signoff install` created for `signoff` works as is.
+
+Two things differ:
+
+- `ci` sets one status. If you require partial signoffs such as `signoff/tests`, set `context` to that full name. One run cannot set several of them.
+- `ci` never sets a `failure` status, as `gh signoff fail` does. After a failed run, the commit keeps the status it had.
 
 ### Require a signoff before merging
 
