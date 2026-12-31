@@ -130,7 +130,8 @@ func postSignoff(dir, sha, context, description string) error {
 	return err
 }
 
-// output runs a command and returns its trimmed stdout. The error contains
+// output runs a command and returns its stdout without the final newline.
+// Other whitespace stays, because it can be part of a path. The error contains
 // what the command wrote to stderr.
 func output(dir, name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
@@ -146,5 +147,5 @@ func output(dir, name string, args ...string) (string, error) {
 		}
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSuffix(string(out), "\n"), nil
 }

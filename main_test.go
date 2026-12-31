@@ -302,6 +302,17 @@ func TestFindsConfig(t *testing.T) {
 	assert.OK(t, strings.Contains(got.stderr, "missing.toml"))
 }
 
+func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
+	f := newFixture(t, "[[step]]\nname = 'Neighbor'\nrun = 'true'\n")
+	for _, name := range []string{"repo ", "repo\n"} {
+		f.git("init", "-q", "../"+name)
+		f.write("../"+name+"/ci.toml", "[[step]]\nname = 'Own'\nrun = 'true'\n")
+		got := f.ciIn("../"+name, "--list")
+		assert.OK(t, got.code == 0)
+		assert.OK(t, got.stdout == "Own\n    true\n")
+	}
+}
+
 func TestTimeoutStopsProcessGroup(t *testing.T) {
 	f := newFixture(t, `
 [[step]]
