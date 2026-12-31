@@ -1,5 +1,5 @@
 {
-  description = "Run the steps in ci.toml in order and sign off the commit";
+  description = "Run the steps in ci.yaml and sign off the commit";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -20,7 +20,7 @@
           version = self.shortRev or "dirty";
           src = self;
           # Update this after every change to go.mod or go.sum. See README.md.
-          vendorHash = "sha256-NsuSivzM6kD7Hj8Ip5KI3O8+0MpGPYZVVoKFFIDLccg=";
+          vendorHash = "sha256-XnqbC0ja7iNzQD42THPfaiZ2Tz64VxQLXUWvrG317Cs=";
           # The tests need git and depend on timing, so they do not run on install.
           doCheck = false;
           meta = {
@@ -37,7 +37,7 @@
         default = {
           type = "app";
           program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-          meta.description = "Run the steps in ci.toml";
+          meta.description = "Run the steps in ci.yaml";
         };
       });
 

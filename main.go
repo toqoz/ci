@@ -1,4 +1,4 @@
-// Command ci runs the steps in ci.toml in order and reports the results.
+// Command ci runs the steps in ci.yaml, group by group, and reports the results.
 package main
 
 import (
@@ -7,20 +7,22 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const usage = `Usage: ci [options]
 
-Run the steps in ci.toml in order.
+Run the steps in ci.yaml, group by group.
 
 Options:
   --group NAME    run the steps in this group (repeatable)
   --step NAME     run this step (repeatable)
   --fail-fast     stop at the first failure
   --list          list the steps and exit
-  --config PATH   read this file instead of ci.toml
+  --config PATH   read this file instead of ci.yaml
   --signoff       set a commit status on HEAD if every step passes
   --no-signoff    do not sign off, even if the config enables it
   --help          show this help
@@ -85,10 +87,26 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// writeFailed returns the exit code for an error from writing to stdout.
+func writeFailed(err error) int {
+	if errors.Is(err, syscall.EPIPE) {
+		return 128 + int(syscall.SIGPIPE)
+	}
+	complain("cannot write the output: %v", err)
+	return exitFailed
+}
+
 func run(args []string) int {
+	// Without this, a write to a closed pipe ends ci at once and leaves steps
+	// running. The write returns an error instead. Do not ignore the signal,
+	// because the steps would inherit that.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+
 	opts, err := parseOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Print(usage)
+		if _, err := fmt.Print(usage); err != nil {
+			return writeFailed(err)
+		}
 		return exitOK
 	}
 	if err != nil {
@@ -106,31 +124,38 @@ func run(args []string) int {
 		complain("%v", err)
 		return exitUsage
 	}
-	steps, err := selectSteps(conf.Steps, opts.groups, opts.steps)
+	groups, err := selectSteps(conf.Groups, opts.groups, opts.steps)
 	if err != nil {
 		complain("%v", err)
 		return exitUsage
 	}
 	if opts.list {
-		printSteps(steps)
+		if err := printSteps(groups); err != nil {
+			return writeFailed(err)
+		}
 		return exitOK
 	}
 
-	signoff := conf.Signoff.Enabled
+	signoff := bool(conf.Signoff.Enabled)
 	if opts.signoff != nil {
 		signoff = *opts.signoff
 	}
 	var g *guard
-	afterStep := func() {}
+	check := func() {}
 	if signoff {
 		g = newGuard(conf.dir)
-		afterStep = g.check
+		check = g.check
 	}
 
-	report := runSteps(steps, conf.dir, opts.failFast, afterStep)
-	report.print()
+	report := runGroups(groups, conf.dir, opts.failFast, check)
+	if report.writeErr == nil {
+		report.writeErr = report.print()
+	}
 	if report.signal != 0 {
 		return 128 + int(report.signal)
+	}
+	if report.writeErr != nil {
+		return writeFailed(report.writeErr)
 	}
 	if !report.passed() {
 		if signoff {
@@ -143,11 +168,16 @@ func run(args []string) int {
 	}
 
 	refusal := g.err
-	if len(steps) < len(conf.Steps) {
+	if len(report.results) < countSteps(conf.Groups) {
 		refusal = errors.New("only some of the steps were selected")
 	}
 	if refusal == nil {
 		refusal = checkPushed(conf.dir, g.start.head)
+	}
+	if refusal == nil {
+		// Printing and asking GitHub took time since the last check.
+		g.check()
+		refusal = g.err
 	}
 	if refusal != nil {
 		complain("no signoff: %v", refusal)
@@ -160,24 +190,26 @@ func run(args []string) int {
 	}
 
 	description := fmt.Sprintf("%d/%d steps passed in %s",
-		len(steps), len(steps), formatDuration(report.elapsed))
-	if err := postSignoff(conf.dir, g.start.head, conf.Signoff.Context, description); err != nil {
+		len(report.results), len(report.results), formatDuration(report.elapsed))
+	if err := postSignoff(conf.dir, g.start.head, string(conf.Signoff.Context), description); err != nil {
 		complain("signoff failed: %v", err)
 		return exitFailed
 	}
-	fmt.Printf("Signed off %.12s as %q\n", g.start.head, conf.Signoff.Context)
+	if _, err := fmt.Printf("Signed off %.12s as %q\n", g.start.head, conf.Signoff.Context); err != nil {
+		return writeFailed(err)
+	}
 	return exitOK
 }
 
-func printSteps(steps []step) {
-	for _, s := range steps {
-		if s.Group == "" {
-			fmt.Println(s.Name)
-		} else {
-			fmt.Printf("%s [%s]\n", s.Name, s.Group)
-		}
-		for line := range strings.Lines(s.Run.String()) {
-			fmt.Printf("    %s\n", strings.TrimRight(line, "\n"))
+func printSteps(groups []group) error {
+	out := &stdout{}
+	for _, g := range groups {
+		for _, s := range g.Steps {
+			fmt.Fprintf(out, "%s [%s]\n", s.Name, g.Name)
+			for line := range strings.Lines(s.Run.String()) {
+				fmt.Fprintf(out, "    %s\n", strings.TrimRight(line, "\n"))
+			}
 		}
 	}
+	return out.err
 }
