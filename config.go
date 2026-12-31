@@ -22,8 +22,6 @@ type config struct {
 	Groups map[text]group `yaml:"groups"`
 	Checks []check        `yaml:"checks"`
 
-	// dir is the directory of the config file. Steps run relative to it.
-	dir string
 	// groupLines has the line of each group in the config file.
 	groupLines map[text]int
 }
@@ -190,7 +188,7 @@ func (c command) String() string {
 func findConfig() (string, error) {
 	root, err := output(".", "git", "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", fmt.Errorf("cannot find the repository root: %w (use --config outside a repository)", err)
+		return "", fmt.Errorf("cannot find the repository root: %w", err)
 	}
 	return filepath.Join(root, configName), nil
 }
@@ -205,20 +203,45 @@ func joinPath(dir, path string) string {
 	return dir + "/" + path
 }
 
-func loadConfig(path string) (*config, error) {
+// resolveConfig returns the path of a config file without symlinks.
+func resolveConfig(path string) (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(joinPath(dir, path))
 	if err != nil {
-		return nil, fmt.Errorf("cannot load %s: %w", path, err)
+		return "", fmt.Errorf("cannot load %s: %w", path, err)
+	}
+	return resolved, nil
+}
+
+// loadConfig reads a config file from the working tree.
+func loadConfig(path string) (*config, error) {
+	resolved, err := resolveConfig(path)
+	if err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}
-	c := &config{dir: filepath.Dir(resolved)}
+	return parseConfig(data, path)
+}
+
+// loadCommittedConfig reads a config file from a commit. The path is relative
+// to the root of the repository.
+func loadCommittedConfig(gitDir, commit, path string) (*config, error) {
+	data, err := output(gitDir, "git", "cat-file", "blob", commit+":"+path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot load %s from the commit: %w", path, err)
+	}
+	return parseConfig([]byte(data), path)
+}
+
+// parseConfig reads a config. The path is only for error messages.
+func parseConfig(data []byte, path string) (*config, error) {
+	c := &config{}
 	if err := decode(data, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}

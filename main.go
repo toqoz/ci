@@ -1,5 +1,5 @@
-// Command ci runs the checks in ci.yaml, reports the results, and signs off the
-// commit.
+// Command ci queues the checks in ci.yaml for the current commit, runs one queue
+// per machine in the background, and signs off the commit.
 package main
 
 import (
@@ -9,21 +9,25 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
-const usage = `Usage: ci [options]
+const usage = `Usage:
+  ci [options]                        queue the checks in ci.yaml for HEAD and print the run ID
+  ci wait [ID]                        wait for a run, print its summary, and exit with its code
+  ci logs [ID] [--check NAME] [-f]    print the output of a run; -f follows it
+  ci list                             list queued, running, and recent runs
+  ci cancel ID                        remove a run from the queue or stop it
 
-Run the checks in ci.yaml in parallel and sign off the ones that pass.
+Without ID, wait and logs use the last run that was queued in this working tree.
 
 Options:
   --check NAME    run only this check (repeatable)
   --step NAME     run only the steps with this name, without signoff (repeatable)
   --fail-fast     stop at the first failure
-  --list          list the checks and exit
+  --list          list the checks in ci.yaml and exit
   --config PATH   read this file instead of ci.yaml
   --signoff       fail if a check with signoff enabled cannot be signed off
   --no-signoff    do not sign off any check
@@ -100,12 +104,23 @@ func writeFailed(err error) int {
 }
 
 func run(args []string) int {
-	// Without this, a write to a closed pipe ends ci at once and leaves steps
-	// running. The write returns an error instead. Do not ignore the signal,
-	// because the steps would inherit that.
+	// Without this, a write to a closed pipe ends ci at once. The write returns
+	// an error instead. Do not ignore the signal, because the steps would
+	// inherit that.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 
-	opts, err := parseOptions(args)
+	if len(args) > 0 && args[0] == runnerCommand {
+		s, err := openStore()
+		if err == nil {
+			err = runQueue(s)
+		}
+		if err != nil {
+			complain("%v", err)
+			return exitFailed
+		}
+		return exitOK
+	}
+	code, err := dispatch(args)
 	if errors.Is(err, flag.ErrHelp) {
 		if _, err := fmt.Print(usage); err != nil {
 			return writeFailed(err)
@@ -113,127 +128,131 @@ func run(args []string) int {
 		return exitOK
 	}
 	if err != nil {
-		complain("%v (see ci --help)", err)
-		return exitUsage
-	}
-	if opts.config == "" {
-		if opts.config, err = findConfig(); err != nil {
-			complain("%v", err)
-			return exitUsage
-		}
-	}
-	conf, err := loadConfig(opts.config)
-	if err != nil {
 		complain("%v", err)
-		return exitUsage
-	}
-	checks, err := selectChecks(conf.Checks, opts.checks, opts.steps)
-	if err != nil {
-		complain("%v", err)
-		return exitUsage
-	}
-	if opts.list {
-		if err := printChecks(checks); err != nil {
-			return writeFailed(err)
-		}
-		return exitOK
-	}
-
-	required := opts.signoff != nil && *opts.signoff
-	signoff := opts.signoff == nil || *opts.signoff
-	if signoff && !slices.ContainsFunc(checks, check.signsOff) {
-		if required {
-			complain("nothing to sign off: signoff is false for every selected check")
-		}
-		signoff = false
-	}
-	var g *guard
-	watch := func() {}
-	if signoff {
-		g = newGuard(conf.dir)
-		watch = g.check
-	}
-
-	report := runChecks(checks, conf.Groups, conf.dir, opts.failFast, watch)
-	if report.writeErr == nil {
-		report.writeErr = report.print()
-	}
-	if report.signal != 0 {
-		return 128 + int(report.signal)
-	}
-	if report.writeErr != nil {
-		return writeFailed(report.writeErr)
-	}
-	code := exitOK
-	if !report.passed() {
-		code = exitFailed
-	}
-	if signoff {
-		if len(opts.steps) > 0 && g.err == nil {
-			g.err = errors.New("--step selects only some of the steps")
-		}
-		if signoffCode := signOff(report, g, required); signoffCode != exitOK {
-			code = signoffCode
-		}
 	}
 	return code
 }
 
-// signOff sets a commit status for each check that passed, unless the check
-// turns signoff off. It returns the exit code for the signoff alone.
-func signOff(report report, g *guard, required bool) int {
-	var ready []checkResult
-	var notPassed []string
-	for _, c := range report.checks {
-		if !c.check.signsOff() {
-			continue
-		}
-		if c.status() == passed {
-			ready = append(ready, c)
-		} else {
-			notPassed = append(notPassed, strconv.Quote(string(c.check.Name.text)))
+// dispatch runs the command that args select. It returns the exit code, and an
+// error to print, if any.
+func dispatch(args []string) (int, error) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "wait", "logs", "list", "cancel":
+			return runSubcommand(args[0], args[1:])
 		}
 	}
-	if len(notPassed) > 0 {
-		complain("no signoff for %s: not every step passed", strings.Join(notPassed, ", "))
+	opts, err := parseOptions(args)
+	if err != nil {
+		return exitUsage, seeHelp(err)
 	}
-	if len(ready) == 0 {
-		return exitOK // The failed checks already make ci fail.
+	if opts.list {
+		if opts.config == "" {
+			if opts.config, err = findConfig(); err != nil {
+				return exitUsage, err
+			}
+		}
+		conf, err := loadConfig(opts.config)
+		if err != nil {
+			return exitUsage, err
+		}
+		checks, err := selectChecks(conf.Checks, opts.checks, opts.steps)
+		if err != nil {
+			return exitUsage, err
+		}
+		if err := printChecks(checks); err != nil {
+			return writeFailed(err), nil
+		}
+		return exitOK, nil
 	}
 
-	if g.err == nil {
-		g.err = checkPushed(g.dir, g.start.head)
+	r, err := newRun(opts)
+	if err != nil {
+		return exitUsage, err
 	}
-	code := exitOK
-	for i, c := range ready {
-		// Printing and asking GitHub took time since the last check.
-		g.check()
-		if g.err != nil {
-			var names []string
-			for _, c := range ready[i:] {
-				names = append(names, strconv.Quote(string(c.check.Name.text)))
-			}
-			complain("no signoff for %s: %v", strings.Join(names, ", "), g.err)
-			// An explicit request that was not met is an error. The default is
-			// not, so that partial and work-in-progress runs stay usable.
-			if required {
-				code = exitFailed
-			}
+	env, err := runEnvironment()
+	if err != nil {
+		return exitFailed, err
+	}
+	s, err := openStore()
+	if err != nil {
+		return exitFailed, err
+	}
+	if err := s.add(r, env); err != nil {
+		return exitFailed, fmt.Errorf("cannot queue the run: %w", err)
+	}
+	_, writeErr := fmt.Println(r.ID)
+	if err := s.ensureRunner(); err != nil {
+		return exitFailed, fmt.Errorf("run %d is in the queue, but: %w", r.ID, err)
+	}
+	if writeErr != nil {
+		return writeFailed(writeErr), nil
+	}
+	return exitOK, nil
+}
+
+func seeHelp(err error) error {
+	if errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return fmt.Errorf("%w (see ci --help)", err)
+}
+
+func runSubcommand(name string, args []string) (int, error) {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	var check string
+	var follow bool
+	if name == "logs" {
+		flags.StringVar(&check, "check", "", "")
+		flags.BoolVar(&follow, "f", false, "")
+	}
+	// Options can come before and after the ID.
+	id := 0
+	for {
+		if err := flags.Parse(args); err != nil {
+			return exitUsage, seeHelp(err)
+		}
+		if flags.NArg() == 0 {
 			break
 		}
-		context := "signoff/" + string(c.check.Name.text)
-		description := fmt.Sprintf("%d/%d steps passed in %s",
-			len(c.steps), len(c.steps), formatDuration(c.elapsed))
-		if err := postSignoff(g.dir, g.start.head, context, description); err != nil {
-			complain("signoff failed for %q: %v", c.check.Name.text, err)
-			code = exitFailed
-			continue
+		arg := flags.Arg(0)
+		if id != 0 || name == "list" {
+			return exitUsage, seeHelp(fmt.Errorf("unexpected argument %q", arg))
 		}
-		if _, err := fmt.Printf("Signed off %.12s as %q\n", g.start.head, context); err != nil {
-			return writeFailed(err)
+		var err error
+		if id, err = strconv.Atoi(arg); err != nil || id < 1 {
+			return exitUsage, seeHelp(fmt.Errorf("%q is not the ID of a run", arg))
+		}
+		args = flags.Args()[1:]
+	}
+	if name == "cancel" && id == 0 {
+		return exitUsage, seeHelp(errors.New("cancel needs the ID of a run"))
+	}
+
+	s, err := openStore()
+	if err != nil {
+		return exitFailed, err
+	}
+	if name == "cancel" {
+		// Do this first, so that a new runner does not start the run.
+		if code, err := cancel(s, id); code != exitOK || err != nil {
+			return code, err
 		}
 	}
-	return code
+	// A restart of the machine leaves runs in the queue without a runner.
+	if err := s.ensureRunner(); err != nil {
+		return exitFailed, err
+	}
+	switch name {
+	case "wait":
+		return wait(s, id)
+	case "logs":
+		return logs(s, id, check, follow)
+	case "list":
+		return list(s)
+	}
+	return exitOK, nil
 }
 
 func printChecks(checks []check) error {

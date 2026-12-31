@@ -1,15 +1,18 @@
 # ci
 
-`ci` runs the checks in `ci.yaml` on your machine and prints which ones passed and how long each took.
-A check is a list of steps that run one after another. Checks run in parallel, and you can limit how many of them run at the same time.
-For each check that passes, `ci` sets a commit status on `HEAD` so that a pull request shows the result.
+`ci` runs the checks in `ci.yaml` on your machine and reports which ones passed and how long each took.
+It puts the current commit in a queue and returns at once. The machine has one queue for all repositories and working trees, and runs one commit at a time.
+A check is a list of steps that run one after another. The checks of a run execute in parallel, and you can limit how many of them run at the same time.
+For each check that passes, `ci` sets a commit status so that a pull request shows the result.
 
 It is a single executable that works with any language or framework, because each step is a command.
 
 ## What it does not do
 
-- It does not isolate checks. They run directly on your machine, in the same working tree, with your tools and your environment variables.
-- It does not run anything on other machines or in the background.
+- It does not isolate checks. They run directly on your machine, with your tools and your environment variables. The checks of a run share one working tree.
+- It does not run uncommitted changes. It runs a commit, in a working tree of its own.
+- It does not install dependencies or copy ignored files, such as `node_modules` or `.env`, from your working tree. It does not check out submodules. If a check needs any of these, add a step.
+- It does not run anything on other machines, or anything that is not in the queue. The queue has no priorities.
 - It does not set `CI` or any other environment variable. If a step needs one, set it in `env`.
 
 ## Install
@@ -93,7 +96,7 @@ Each step accepts these keys:
 | --- | --- | --- |
 | `name` | yes | A name that no other step of the same check uses, ignoring case. |
 | `run` | yes | A string runs in `/bin/sh -e`. A list of strings runs directly, without a shell. |
-| `cwd` | no | The working directory, relative to the config file. The default is the directory of the config file. |
+| `cwd` | no | The working directory, relative to the config file in the working tree of the run. The default is the directory of the config file. |
 | `env` | no | Variables to add to the environment. The values are strings, so quote numbers and `true`. |
 | `timeout` | no | A limit such as `90s` or `1h30m`, or a number of seconds. When a step exceeds it, `ci` stops every process in the step's process group and the step fails. |
 
@@ -105,7 +108,7 @@ An unknown key, a key without a value, and a value of the wrong type are errors.
 
 ### Limit concurrency
 
-All checks run at the same time unless you put them in a group.
+All checks of a run execute at the same time unless you put them in a group.
 `groups` is an optional map from a group name to its settings. The only setting is `concurrency`, which is required: an integer of 1 or more.
 Checks with the same `group` never run more than `concurrency` at a time. Groups do not affect each other, and checks without a `group` have no limit.
 
@@ -116,21 +119,34 @@ A check that names an undefined group and a group that no check uses are errors.
 
 Checks share the working tree, so checks that run at the same time must not write to the same files. To keep two checks apart, put them in a group with `concurrency: 1`.
 
-### Output
-
-If only one check runs, its output appears while it runs.
-
-If several checks run, `ci` holds back the output of each check and prints it as one block when the check finishes, so the output of two checks never mixes.
-The blocks appear in the order in which the checks finish. Each block goes to standard output, including what the steps wrote to standard error.
-Meanwhile, a terminal shows one line with the running checks and how long each has been running. If standard output is not a terminal, or if `TERM` is `dumb`, `ci` prints a line when a check starts instead.
-
 ## Run
 
 ```sh
 ci
 ```
 
+`ci` queues the checks for the commit that `HEAD` points to, prints the ID of the run, and exits. You can then edit files, switch branches, or close the terminal.
+It refuses if the working tree has uncommitted or untracked changes, because the run would not contain them. Ignored files do not count.
+
+To wait for the result:
+
+```sh
+ci wait
+```
+
+| Command | Meaning |
+| --- | --- |
+| `ci [options]` | Queue a run and print its ID. |
+| `ci wait [ID]` | Wait until the run finishes, print the summary, and exit with the exit code of the run. |
+| `ci logs [ID] [--check NAME] [-f]` | Print the output of all checks, or of one. With `-f`, follow it until the checks finish. |
+| `ci list` | List the queued and running runs and the last 20 finished ones. |
+| `ci cancel ID` | Remove a run from the queue, or stop it if it is running. |
+
+Without `ID`, `ci wait` and `ci logs` use the run that was queued last in the current working tree. Another working tree of the same repository has its own last run.
+To be sure that you wait for the run you queued, pass the ID: `id=$(ci) && ci wait "$id"`.
+
 Without `--config`, `ci` reads `ci.yaml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.yaml`.
+It reads the file from the commit and reports errors before it queues the run.
 If the config file is a symlink, its directory is that of the file it points to.
 A failed step does not stop the other steps or checks unless you pass `--fail-fast`.
 
@@ -139,9 +155,9 @@ A failed step does not stop the other steps or checks unless you pass `--fail-fa
 | `--check NAME` | Run only this check. Repeatable. |
 | `--step NAME` | Run only the steps with this name, in every selected check that has one. Repeatable. A run with this option does not sign off. |
 | `--fail-fast` | Stop at the first failure. No other step or check starts, and running ones are stopped and count as interrupted. |
-| `--list` | List the checks with their groups and steps, and exit. |
-| `--config PATH` | Read this file instead. Steps run in its directory, and signoff applies to the repository that contains it. |
-| `--signoff` | Require signoff: exit with 1 if a check that passed cannot be signed off. |
+| `--list` | List the checks in the config file with their groups and steps, and exit. This reads the file in your working tree. |
+| `--config PATH` | Read this file instead. `ci` queues the repository that contains it, and steps run in its directory. |
+| `--signoff` | Require signoff: the run fails with 1 if a check that passed cannot be signed off. |
 | `--no-signoff` | Do not sign off any check. |
 
 `--check` and `--step` match the whole name and ignore case.
@@ -149,7 +165,7 @@ If you repeat an option, `ci` runs everything that matches any of its names.
 If you pass both options, `ci` runs only the steps that match both. For example, `ci --check ios --step test` runs the step `test` of the check `ios`.
 A check name that matches nothing is an error, and so is a step name that matches nothing in the selected checks.
 
-The output ends with a summary:
+`ci wait` prints a summary:
 
 ```
 Summary
@@ -162,17 +178,47 @@ Failed: ios / test
 1/2 checks passed in 48.12s
 ```
 
+These are the exit codes of a run. `ci wait` exits with them:
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Every selected check passed. |
-| 1 | A check failed, a signoff that you required did not happen, or a request to set a status failed. |
-| 2 | The config or the command line is invalid. |
-| 128 + signal | A signal stopped the run. Ctrl-C gives 130. |
+| 1 | A check failed, the run could not start, a signoff that you required did not happen, or a request to set a status failed. |
+| 128 + signal | The run was interrupted. `ci cancel` gives 143. |
 
-Ctrl-C stops the running steps, skips the rest, and prints the summary.
-If a step does not exit within 5 seconds, `ci` kills it. A second Ctrl-C kills it immediately.
+`ci` itself exits with 0 when the run is in the queue. Every command exits with 2 if the config, the command line, or the ID is invalid.
 
-If the program that reads the output exits, as in `ci | head`, `ci` notices the next time it prints something. If several checks run, it stops the running steps. If only one check runs, it does not start the next step. It then exits with 141.
+Ctrl-C stops `ci wait` and `ci logs`, but not the run. To stop the run, use `ci cancel`.
+It sends `SIGTERM` to the running steps, kills those that do not exit within 5 seconds, and skips the rest. A canceled run does not sign off.
+
+### How the queue works
+
+Runs execute one at a time, in the order in which you queued them.
+The queue belongs to your user account, so another user of the machine has another one.
+There is nothing to install or start. If no runner is active, `ci` starts one in the background. It exits when the queue is empty.
+
+If the machine restarts or the runner is killed, the current run counts as interrupted, and the other runs stay in the queue. The next `ci` command, such as `ci list`, starts a runner that continues with them.
+Killing the runner with `SIGKILL` leaves the steps that it started running.
+
+A run has the environment variables of the shell in which you queued it, except those that tell git which repository to use, such as `GIT_DIR`.
+Until the run finishes, `ci` keeps them in a file that only you can read.
+
+### Where files are
+
+Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on macOS as well as on Linux.
+
+| Path | Content |
+| --- | --- |
+| `runs/<ID>/<check>.log` | The output of one check, written while it runs. Characters other than ASCII letters, digits, `.`, `_`, and `-` become `-` in the file name. |
+| `runs/<ID>/run.json` | The state and the result of the run: the exit code, and the status and duration of each check and step. It also has the name of each log file. |
+| `worktrees/<repository>-<hash>/` | The working tree in which `ci` runs the commits of one repository. |
+
+`ci` keeps the last 50 finished runs and deletes older ones.
+
+Each repository has one such working tree, which `ci` creates with `git worktree add`. It appears in `git worktree list`.
+Before each run, `ci` checks out the commit there, without git hooks, and deletes untracked files. It keeps ignored files, so build caches survive from one run to the next.
+`ci` never changes files in your own working tree.
+`ci` does not delete these working trees. To delete one, run `git worktree remove --force PATH` while no run of the repository is in the queue. The next run creates it again.
 
 ## Sign off a commit
 
@@ -181,35 +227,27 @@ git push
 ci
 ```
 
-After all checks have finished, `ci` calls `gh api` once for each check that passed and sets a `success` status on `HEAD`.
+After all checks of a run have finished, the runner calls `gh api` once for each check that passed and sets a `success` status on the commit.
 The status is named `signoff/<check name>`, for example `signoff/ios`. A check with `signoff: false` gets no status.
 A check that fails does not keep the others from being signed off.
 `gh` handles authentication and chooses the repository. If you have several remotes, choose one with `gh repo set-default`.
 
 You can sign off some of the checks with `--check`, for example `ci --check ios`.
 
-`ci` prints the reason and does not sign off a check if one of its steps failed. It does not sign off any check if any of these is true:
+A check is not signed off if one of its steps failed. No check is signed off if any of these is true:
 
 - You used `--step`.
-- A signal stopped the run.
-- The working tree had uncommitted or untracked files before the run or at any later check of the working tree. Ignored files do not count.
-- `HEAD` pointed to another commit at any time during the run, even if it moved back.
-- The reflog of `HEAD` is missing or empty, or it lost entries during the run. `ci` needs it to see a move that is undone while steps run. Git creates this reflog unless `core.logAllRefUpdates` is `false`.
+- The run was canceled or interrupted. If you cancel it while it is setting the statuses, those that are already set remain.
+- After all checks have finished, the working tree of the run has uncommitted or untracked changes, or its `HEAD` is another commit. Ignored files do not count.
 - The GitHub repository does not have the commit. `ci` asks GitHub, in the same repository that receives the status.
 - `ci` cannot ask GitHub, for example because `gh` is not installed, the network is down, or you do not have access.
 
-Without `--signoff`, none of these makes `ci` fail unless a step failed. You can still run some of the steps, or run with uncommitted changes, without an error.
-With `--signoff`, `ci` exits with 1 if a check that passed could not be signed off. `--signoff` does not override `signoff: false` in the config.
-In both cases, `ci` exits with 1 if a request that sets a status fails.
+`ci wait` prints the reason. Without `--signoff`, none of these makes the run fail unless a step failed or the run was interrupted.
+With `--signoff`, the run fails with 1 if a check that passed could not be signed off. `--signoff` does not override `signoff: false` in the config.
+In both cases, the run fails with 1 if a request that sets a status fails.
 
-### What signoff does not detect
-
-Do not edit files during a run. `ci` looks at the working tree and `HEAD` when the run starts, whenever a step finishes and no other step is running, after all checks have finished, and immediately before it sets each status.
-
-- **While checks run concurrently, `ci` does not detect a change to files that is started and undone.** For example, one check can edit a file and restore it while another check reads it, and `ci` signs off both.
-- If only one check runs, `ci` also looks between its steps. It still does not see an edit that is undone within one step.
-
-The reflog shows a move of `HEAD` that was undone, even while checks run concurrently.
+A run uses its own working tree, so what you do in yours does not affect it.
+`ci` looks at that working tree only once, at the end. It does not detect a change that the steps make and undo.
 
 ### Require a signoff before merging
 
@@ -243,7 +281,7 @@ After you change `go.mod` or `go.sum`, update `vendorHash` in `flake.nix`:
 To run every check in this repository's own `ci.yaml`:
 
 ```sh
-go run .
+go run . && go run . wait
 ```
 
 ## License
