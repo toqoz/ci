@@ -430,7 +430,7 @@ func TestInvalidConfig(t *testing.T) {
 const signoffSteps = `
 [[step]]
 name = "A"
-run = "true"
+run = 'eval "$STEP_A"'
 [[step]]
 name = "B"
 run = 'eval "$STEP_B"'
@@ -460,6 +460,7 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f.setenv("GH_LOG", f.log)
 	f.setenv("GH_ERROR", "")
+	f.setenv("STEP_A", "true")
 	f.setenv("STEP_B", "true")
 
 	origin := filepath.Join(bin, "origin.git")
@@ -468,6 +469,7 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	f.git("remote", "add", "origin", origin)
 	f.git("add", "ci.toml")
 	f.git("commit", "-q", "-m", "Add config")
+	f.git("commit", "-q", "--allow-empty", "-m", "Second")
 	f.git("push", "-q", "origin", "main")
 	return f
 }
@@ -494,6 +496,14 @@ func TestSignoffPostsStatusForHead(t *testing.T) {
 	assert.OK(t, slices.Contains(args, "context=signoff"))
 }
 
+func TestSignoffAllowsNewBranchAtSameCommit(t *testing.T) {
+	f := newSignoffFixture(t, signoffSteps)
+	f.setenv("STEP_A", "git switch -q -c other")
+	got := f.ci("--signoff")
+	assert.OK(t, got.code == 0)
+	assert.OK(t, f.request() != nil)
+}
+
 func TestSignoffIsOffByDefault(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
 	got := f.ci()
@@ -514,6 +524,14 @@ func TestSignoffFromConfig(t *testing.T) {
 
 func TestSignoffRefused(t *testing.T) {
 	untracked := func(f *signoffFixture) { f.write("new.txt", "") }
+	stepA := func(script string) func(*signoffFixture) {
+		return func(f *signoffFixture) { f.setenv("STEP_A", script) }
+	}
+	// Without a reflog, only the check after each step can see a move.
+	noReflog := func(f *signoffFixture) {
+		f.git("config", "core.logAllRefUpdates", "false")
+		must(f.t, os.RemoveAll(filepath.Join(f.repo, ".git", "logs")))
+	}
 	stepB := func(script string) func(*signoffFixture) {
 		return func(f *signoffFixture) { f.setenv("STEP_B", script) }
 	}
@@ -526,7 +544,19 @@ func TestSignoffRefused(t *testing.T) {
 		"partial run":     {args: []string{"--step", "A"}, want: "only some of the steps were selected"},
 		"untracked file":  {setup: []func(*signoffFixture){untracked}, want: "had uncommitted changes when the run started"},
 		"cleaned by step": {setup: []func(*signoffFixture){untracked, stepB("rm new.txt")}, want: "had uncommitted changes when the run started"},
-		"dirtied by step": {setup: []func(*signoffFixture){stepB("touch new.txt")}, want: "the working tree has uncommitted changes"},
+		"dirtied by step": {setup: []func(*signoffFixture){stepB("touch new.txt")}, want: "the working tree had uncommitted changes after a step"},
+		"dirtied and cleaned by steps": {
+			setup: []func(*signoffFixture){stepA("touch new.txt"), stepB("rm new.txt")},
+			want:  "the working tree had uncommitted changes after a step",
+		},
+		"HEAD moved and restored by steps": {
+			setup: []func(*signoffFixture){noReflog, stepA("git checkout -q --detach HEAD~"), stepB("git checkout -q main")},
+			want:  "HEAD moved during the run",
+		},
+		"HEAD moved and restored within a step": {
+			setup: []func(*signoffFixture){stepA("git checkout -q --detach HEAD~ && git checkout -q main")},
+			want:  "HEAD moved during the run",
+		},
 		"moved HEAD": {
 			setup: []func(*signoffFixture){stepB("git -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m Move")},
 			want:  "HEAD moved during the run",

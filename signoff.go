@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 )
 
 type worktree struct {
 	head  string
 	dirty bool
+	// reflog lists the commits that HEAD pointed to, newest first.
+	reflog []string
 }
 
 func readWorktree(dir string) (worktree, error) {
@@ -22,29 +25,62 @@ func readWorktree(dir string) (worktree, error) {
 	if err != nil {
 		return worktree{}, err
 	}
-	return worktree{head: head, dirty: changes != ""}, nil
+	reflog, err := output(dir, "git", "reflog", "show", "--format=%H", "HEAD")
+	if err != nil {
+		return worktree{}, err
+	}
+	return worktree{head: head, dirty: changes != "", reflog: strings.Fields(reflog)}, nil
 }
 
-// checkSignoff returns an error unless the run that started at before vouches
-// for a pushed HEAD.
-func checkSignoff(dir string, before worktree, partial bool) error {
-	if partial {
-		return errors.New("only some of the steps were selected")
+// movedSince reports whether HEAD pointed to another commit at any time since
+// start. The reflog shows moves that were undone before w was read.
+func (w worktree) movedSince(start worktree) bool {
+	if w.head != start.head {
+		return true
 	}
-	if before.dirty {
-		return errors.New("the working tree had uncommitted changes when the run started")
+	added := max(0, len(w.reflog)-len(start.reflog))
+	return slices.ContainsFunc(w.reflog[:added], func(commit string) bool {
+		return commit != start.head
+	})
+}
+
+// guard watches whether every step runs against the same clean commit.
+type guard struct {
+	dir   string
+	start worktree
+	// err is the first reason not to sign off. Later checks do not clear it.
+	err error
+}
+
+func newGuard(dir string) *guard {
+	g := &guard{dir: dir}
+	g.start, g.err = readWorktree(dir)
+	if g.err == nil && g.start.dirty {
+		g.err = errors.New("the working tree had uncommitted changes when the run started")
 	}
-	after, err := readWorktree(dir)
-	if err != nil {
-		return err
+	return g
+}
+
+// check compares the working tree with the start of the run. Call it after
+// each step. The result also holds for the start of the next step.
+func (g *guard) check() {
+	if g.err != nil {
+		return
 	}
-	if after.head != before.head {
-		return errors.New("HEAD moved during the run")
+	now, err := readWorktree(g.dir)
+	switch {
+	case err != nil:
+		g.err = err
+	case now.movedSince(g.start):
+		g.err = errors.New("HEAD moved during the run")
+	case now.dirty:
+		g.err = errors.New("the working tree had uncommitted changes after a step")
 	}
-	if after.dirty {
-		return errors.New("the working tree has uncommitted changes")
-	}
-	refs, err := output(dir, "git", "for-each-ref", "--count=1", "--contains", after.head, "refs/remotes")
+}
+
+// checkPushed returns an error unless a remote-tracking branch contains sha.
+func checkPushed(dir, sha string) error {
+	refs, err := output(dir, "git", "for-each-ref", "--count=1", "--contains", sha, "refs/remotes")
 	if err != nil {
 		return err
 	}

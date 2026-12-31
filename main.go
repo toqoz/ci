@@ -120,13 +120,14 @@ func run(args []string) int {
 	if opts.signoff != nil {
 		signoff = *opts.signoff
 	}
-	var before worktree
-	var signoffErr error
+	var g *guard
+	afterStep := func() {}
 	if signoff {
-		before, signoffErr = readWorktree(conf.dir)
+		g = newGuard(conf.dir)
+		afterStep = g.check
 	}
 
-	report := runSteps(steps, conf.dir, opts.failFast)
+	report := runSteps(steps, conf.dir, opts.failFast, afterStep)
 	report.print()
 	if report.signal != 0 {
 		return 128 + int(report.signal)
@@ -141,11 +142,15 @@ func run(args []string) int {
 		return exitOK
 	}
 
-	if signoffErr == nil {
-		signoffErr = checkSignoff(conf.dir, before, len(steps) < len(conf.Steps))
+	refusal := g.err
+	if len(steps) < len(conf.Steps) {
+		refusal = errors.New("only some of the steps were selected")
 	}
-	if signoffErr != nil {
-		complain("no signoff: %v", signoffErr)
+	if refusal == nil {
+		refusal = checkPushed(conf.dir, g.start.head)
+	}
+	if refusal != nil {
+		complain("no signoff: %v", refusal)
 		// An explicit request that was not met is an error. A default from the
 		// config is not, so that partial and work-in-progress runs stay usable.
 		if opts.signoff != nil {
@@ -156,11 +161,11 @@ func run(args []string) int {
 
 	description := fmt.Sprintf("%d/%d steps passed in %s",
 		len(steps), len(steps), formatDuration(report.elapsed))
-	if err := postSignoff(conf.dir, before.head, conf.Signoff.Context, description); err != nil {
+	if err := postSignoff(conf.dir, g.start.head, conf.Signoff.Context, description); err != nil {
 		complain("signoff failed: %v", err)
 		return exitFailed
 	}
-	fmt.Printf("Signed off %.12s as %q\n", before.head, conf.Signoff.Context)
+	fmt.Printf("Signed off %.12s as %q\n", g.start.head, conf.Signoff.Context)
 	return exitOK
 }
 

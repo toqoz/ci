@@ -92,7 +92,8 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm%02ds", seconds/60, seconds%60)
 }
 
-func runSteps(steps []step, dir string, failFast bool) report {
+// runSteps runs the steps in order and calls afterStep after each one.
+func runSteps(steps []step, dir string, failFast bool, afterStep func()) report {
 	signals := make(chan os.Signal, 2)
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		// Leave signals alone that the caller ignores, as nohup does.
@@ -104,11 +105,16 @@ func runSteps(steps []step, dir string, failFast bool) report {
 	started := time.Now()
 	var r report
 	for i, s := range steps {
+		// A signal may have arrived while no step was running.
+		if r.signal = pending(signals); r.signal != 0 {
+			break
+		}
 		fmt.Printf("==> [%d/%d] %s\n", i+1, len(steps), s.Name)
 		var res result
 		res, r.signal = runStep(s, dir, signals)
 		r.results = append(r.results, res)
 		fmt.Printf("<== %s in %s\n\n", res.outcome(), formatDuration(res.elapsed))
+		afterStep()
 		if r.signal != 0 || (failFast && res.status != passed) {
 			break
 		}
@@ -121,12 +127,20 @@ func runSteps(steps []step, dir string, failFast bool) report {
 	// After Stop returns, signals have their default effect again. One that
 	// arrived just after the last step is still in the channel.
 	signal.Stop(signals)
-	select {
-	case sig := <-signals:
-		r.signal = sig.(syscall.Signal)
-	default:
+	if sig := pending(signals); sig != 0 {
+		r.signal = sig
 	}
 	return r
+}
+
+// pending returns a signal that is already in the channel, or 0.
+func pending(signals <-chan os.Signal) syscall.Signal {
+	select {
+	case sig := <-signals:
+		return sig.(syscall.Signal)
+	default:
+		return 0
+	}
 }
 
 // runStep runs one step. It also returns the signal that interrupted ci
