@@ -159,12 +159,14 @@ Anyone with write access to the repository can set the status by hand. It record
 
 ## Develop
 
-The tests use [gopwt](https://github.com/toqoz/gopwt), which prints the values inside a failed assertion.
-`go.mod` pins its version, so you do not have to install it:
+Run the tests:
 
 ```sh
-go tool gopwt test ./...
+go test ./...
 ```
+
+The assertions come from [gopwt](https://github.com/toqoz/gopwt), a dependency in `go.mod`.
+To also see the values inside a failed assertion, run `go tool gopwt test ./...`. You do not have to install anything.
 
 `nix develop` opens a shell with Go.
 

@@ -4,5 +4,5 @@ run = ["go", "vet", "./..."]
 
 [[step]]
 name = "Tests"
-run = ["go", "tool", "gopwt", "test", "-count=1", "./..."]
+run = ["go", "test", "-count=1", "./..."]
 timeout = 300
