@@ -281,6 +281,12 @@ groups:
 func (f *fixture) startStalled(args ...string) (*exec.Cmd, *bufio.Reader) {
 	f.t.Helper()
 	cmd, _, _ := f.command(".", args...)
+	return cmd, f.stall(cmd)
+}
+
+// stall starts cmd as startStalled does.
+func (f *fixture) stall(cmd *exec.Cmd) *bufio.Reader {
+	f.t.Helper()
 	r, w, err := os.Pipe()
 	must(f.t, err)
 	f.t.Cleanup(func() { r.Close() })
@@ -294,7 +300,7 @@ func (f *fixture) startStalled(args ...string) (*exec.Cmd, *bufio.Reader) {
 		line, err := stdout.ReadString('\n')
 		must(f.t, err)
 		if strings.HasPrefix(line, "==> [1/") {
-			return cmd, stdout
+			return stdout
 		}
 	}
 }
@@ -345,6 +351,8 @@ func TestSignalWithStalledOutput(t *testing.T) {
 
 	t.Run("until ci exits", func(t *testing.T) {
 		f := newFixture(t, config)
+		tmp := t.TempDir()
+		f.setenv("TMPDIR", tmp)
 		cmd, _ := f.startStalled()
 		exited := make(chan struct{})
 		go func() {
@@ -360,6 +368,40 @@ func TestSignalWithStalledOutput(t *testing.T) {
 				return false
 			}
 		}))
+		assert.OK(t, cmd.ProcessState.ExitCode() == 130)
 		assert.OK(t, gone(f.pid()))
+		assert.OK(t, isEmpty(t, tmp))
 	})
+}
+
+func isEmpty(t *testing.T, dir string) bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	must(t, err)
+	return len(entries) == 0
+}
+
+func TestStalledOutputDoesNotHoldFileDescriptors(t *testing.T) {
+	steps := []string{"Big", big}
+	for i := range 56 {
+		steps = append(steps, fmt.Sprintf("Step %d", i), fmt.Sprintf("echo output %d", i))
+	}
+	steps = append(steps, "Last", "touch last")
+	f := newFixture(t, parallelConfig(2, steps...))
+	tmp := t.TempDir()
+	f.setenv("TMPDIR", tmp)
+
+	cmd, _, _ := f.command(".")
+	cmd.Args = append([]string{"sh", "-c", `ulimit -n 32; exec "$0" "$@"`}, cmd.Path)
+	cmd.Path = "/bin/sh"
+	stdout := f.stall(cmd)
+	// Every step can run while the output of the first one is still waiting.
+	assert.OK(t, eventually(func() bool { return f.exists("last") }))
+	rest, err := io.ReadAll(stdout)
+	must(t, err)
+	cmd.Wait()
+	assert.OK(t, cmd.ProcessState.ExitCode() == 0)
+	assert.OK(t, strings.Contains(string(rest), "\n58/58 passed in "))
+	assert.OK(t, strings.Contains(string(rest), "] Step 55\noutput 55\n<== passed"))
+	assert.OK(t, isEmpty(t, tmp))
 }

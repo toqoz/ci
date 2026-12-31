@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,8 +20,9 @@ const progressInterval = 500 * time.Millisecond
 // job is a running step of a parallel group.
 type job struct {
 	*process
-	index  int
-	output *os.File
+	index int
+	// output is the path of the file with the output, or empty.
+	output string
 	// signals passes on the signals that ci receives.
 	signals chan os.Signal
 	result  result
@@ -45,6 +45,10 @@ func (r *runner) runParallel(first, end, limit int) {
 	var running []*job
 	// A job sends at most two events, so sending never blocks.
 	events := make(chan event, 2*(end-first))
+	// If this fails, dir is empty and startJob reports the same problem.
+	dir, _ := os.MkdirTemp("", "ci-output-")
+	defer os.RemoveAll(dir)
+
 	out := newPrinter(end - first)
 	handle := func(e event) {
 		if !e.finished {
@@ -92,7 +96,7 @@ func (r *runner) runParallel(first, end, limit int) {
 		}
 		if next < end && len(running) < limit && !r.stopping() {
 			out.started(r.title(next))
-			j := r.startJob(next)
+			j := r.startJob(next, dir)
 			running = append(running, j)
 			next++
 			if j.err != nil {
@@ -125,38 +129,48 @@ func (r *runner) runParallel(first, end, limit int) {
 	// No step is running, but stdout can still be blocked.
 	flushed := out.close()
 	for {
-		if r.signal != 0 {
-			// Let another signal end ci instead of waiting for stdout.
-			signal.Stop(r.signals)
-		}
 		select {
 		case <-flushed:
 			return
 		case sig := <-r.signals:
+			if r.signal != 0 {
+				// This is not the first one, so do not wait for stdout.
+				os.RemoveAll(dir)
+				os.Exit(128 + int(sig.(syscall.Signal)))
+			}
 			interrupt(sig.(syscall.Signal))
 		}
 	}
 }
 
-// startJob starts step i with its output in a temporary file.
-func (r *runner) startJob(i int) *job {
+// startJob starts step i with its output in a new file in dir.
+func (r *runner) startJob(i int, dir string) *job {
 	j := &job{index: i, signals: make(chan os.Signal, 2)}
 	s := r.results[i].step
-	output, err := os.CreateTemp("", "ci-output-")
+	output, err := os.CreateTemp(dir, "ci-output-")
 	if err != nil {
 		j.process = &process{step: s, started: time.Now(), err: err}
 		return j
 	}
-	// The open file stays usable, and nothing is left behind if ci is killed.
-	os.Remove(output.Name())
-	j.output = output
+	// The step has its own descriptor. Many finished steps can wait for a slow
+	// stdout, so do not keep one open for each.
+	defer output.Close()
+	j.output = output.Name()
 	// One file for both keeps stdout and stderr in the order of the writes.
 	j.process = startStep(s, r.dir, output, output)
 	return j
 }
 
-// printOutput copies the file to stdout and ends it with a newline.
-func printOutput(file *os.File) {
+// printOutput copies the file to stdout, ends it with a newline, and deletes
+// the file.
+func printOutput(path string) {
+	defer os.Remove(path)
+	file, err := os.Open(path)
+	if err != nil {
+		complain("cannot read the output of the step: %v", err)
+		return
+	}
+	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
 		complain("cannot read the output of the step: %v", err)
@@ -166,8 +180,8 @@ func printOutput(file *os.File) {
 	if size == 0 {
 		return
 	}
-	// Background processes can share the file offset, so do not move it.
-	if _, err := io.Copy(os.Stdout, io.NewSectionReader(file, 0, size)); err != nil {
+	// Background processes can still write, so stop at the current size.
+	if _, err := io.CopyN(os.Stdout, file, size); err != nil {
 		complain("cannot print the output of the step: %v", err)
 	}
 	last := make([]byte, 1)
@@ -186,7 +200,7 @@ type printer struct {
 
 type message struct {
 	header string
-	output *os.File
+	output string
 	footer string
 	// progress is the progress line to show afterwards, if any.
 	progress string
@@ -215,9 +229,8 @@ func (p *printer) print(m message) {
 		fmt.Print("\r\x1b[K")
 	}
 	fmt.Print(m.header)
-	if m.output != nil {
+	if m.output != "" {
 		printOutput(m.output)
-		m.output.Close()
 	}
 	fmt.Print(m.footer)
 	if p.isTerminal && m.progress != "" {
@@ -234,7 +247,7 @@ func (p *printer) started(title string) {
 }
 
 // block prints the output of a finished step, and then the steps in running.
-func (p *printer) block(header string, output *os.File, footer string, running []*job) {
+func (p *printer) block(header, output, footer string, running []*job) {
 	p.messages <- message{header, output, footer, progressLine(running)}
 }
 
