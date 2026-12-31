@@ -152,11 +152,19 @@ func runStep(s step, dir string, signals <-chan os.Signal) (result, syscall.Sign
 	}
 
 	argv := s.Run.argv()
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = filepath.Join(dir, s.Cwd)
-	if filepath.IsAbs(s.Cwd) {
-		cmd.Dir = s.Cwd
+	cwd := s.Cwd
+	if !filepath.IsAbs(cwd) {
+		cwd = filepath.Join(dir, cwd)
 	}
+	searchPath, ok := s.Env["PATH"]
+	if !ok {
+		searchPath = os.Getenv("PATH")
+	}
+	program, err := findProgram(argv[0], searchPath, cwd)
+	if err != nil {
+		return finish(failed, err.Error()), 0
+	}
+	cmd := &exec.Cmd{Path: program, Args: argv, Dir: cwd}
 	cmd.Env = cmd.Environ()
 	for key, value := range s.Env {
 		cmd.Env = append(cmd.Env, key+"="+value)
@@ -194,6 +202,23 @@ func runStep(s step, dir string, signals <-chan os.Signal) (result, syscall.Sign
 		stopGroup(cmd.Process.Pid, sig.(syscall.Signal), exited, signals)
 		return finish(interrupted, ""), sig.(syscall.Signal)
 	}
+}
+
+// findProgram looks for name in searchPath, the PATH that the step receives.
+// exec.Command would use the PATH of ci instead. Relative entries start at cwd.
+func findProgram(name, searchPath, cwd string) (string, error) {
+	if strings.Contains(name, "/") {
+		return name, nil
+	}
+	for _, dir := range filepath.SplitList(searchPath) {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(cwd, dir)
+		}
+		if program, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+			return program, nil
+		}
+	}
+	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 }
 
 // stopGroup sends sig to a process group and waits for all of it to exit.

@@ -239,6 +239,38 @@ run = 'cat; echo "$(basename "$PWD") ${CI-unset}"'
 	assert.OK(t, strings.Contains(got.stdout, "\nrepo unset\n"))
 }
 
+func TestFindsProgramInStepPath(t *testing.T) {
+	f := newFixture(t, `
+[[step]]
+name = "Step PATH"
+run = ["tool", "a b"]
+env = { PATH = "tools:/usr/bin:/bin" }
+[[step]]
+name = "Own PATH"
+run = ["tool"]
+[[step]]
+name = "Not in step PATH"
+run = ["tool"]
+env = { PATH = "/usr/bin:/bin" }
+[[step]]
+name = "Relative to cwd"
+run = ["./tool"]
+cwd = "tools"
+`)
+	bin := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(f.repo, "tools"), 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "tool"), []byte("#!/bin/sh\necho own\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(f.repo, "tools", "tool"), []byte("#!/bin/sh\necho \"step $1\"\n"), 0o755))
+	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got := f.ci()
+	assert.OK(t, got.code == 1)
+	assert.OK(t, strings.Contains(got.stdout, "] Step PATH\nstep a b\n"))
+	assert.OK(t, strings.Contains(got.stdout, "] Own PATH\nown\n"))
+	assert.OK(t, strings.Contains(got.stdout, "] Relative to cwd\nstep \n"))
+	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Not in step PATH\n3/4 passed"))
+}
+
 func TestFindsConfig(t *testing.T) {
 	f := newFixture(t, "[[step]]\nname = 'Where'\nrun = 'basename \"$PWD\"'\n")
 	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))

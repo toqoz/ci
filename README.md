@@ -77,7 +77,7 @@ Each `[[step]]` accepts these keys:
 
 Because of `-e`, a script with several lines stops at the first line that fails.
 Steps cannot read from the terminal. Their standard input is empty.
-When `run` is an array, `ci` looks for the program in its own `PATH`, even if `env` sets another one.
+When `run` is an array and `env` sets `PATH`, `ci` looks for the program in that `PATH`.
 
 An unknown key is an error.
 
