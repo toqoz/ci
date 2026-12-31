@@ -108,17 +108,18 @@ func (g *guard) check() {
 	g.err = err
 }
 
-var errNotPushed = errors.New("HEAD is not pushed to the GitHub repository")
-
 // checkPushed asks GitHub for the commit in the repository that receives the
 // status. Local remote-tracking branches can be stale or belong to another
-// remote. It returns errNotPushed if the repository does not have the commit.
+// remote.
 func checkPushed(dir, sha string) error {
 	_, err := output(dir, "gh", "api", "--silent", "repos/{owner}/{repo}/commits/"+sha)
-	if err != nil && strings.Contains(err.Error(), "(HTTP 422)") {
-		return errNotPushed
+	if err == nil {
+		return nil
 	}
-	return err
+	if strings.Contains(err.Error(), "(HTTP 422)") {
+		return errors.New("HEAD is not pushed to the GitHub repository")
+	}
+	return fmt.Errorf("cannot check whether HEAD is pushed: %w", err)
 }
 
 func postSignoff(dir, sha, context, description string) error {

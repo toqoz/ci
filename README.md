@@ -144,10 +144,11 @@ The status is named `signoff` unless you change `context`.
 - `HEAD` pointed to another commit at any time during the run, even if it moved back.
 - The reflog of `HEAD` is missing or empty, or it lost entries during the run. `ci` needs it to see a move that is undone within one step. Git creates this reflog unless `core.logAllRefUpdates` is `false`.
 - The GitHub repository does not have the commit. `ci` asks GitHub, in the same repository that receives the status.
+- `ci` cannot ask GitHub, for example because `gh` is not installed, the network is down, or you do not have access.
 
 With `--signoff`, each of these makes `ci` exit with 1.
 If only the config enables signoff, a failed step is the only one that does. You can still run some of the steps, or run with uncommitted changes, without an error.
-In both cases, `ci` exits with 1 if a request to GitHub fails for another reason, such as a network error or missing access.
+In both cases, `ci` exits with 1 if the request that sets the status fails.
 
 Do not edit files during a run. `ci` checks them between steps, so it does not see an edit that you undo before the step ends.
 

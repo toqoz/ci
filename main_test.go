@@ -755,14 +755,49 @@ func TestSignoffRefusedFromConfigIsNotAnError(t *testing.T) {
 }
 
 func TestSignoffRequestFails(t *testing.T) {
-	for _, request := range []string{"/commits/", "/statuses/"} {
-		for _, args := range [][]string{{"--signoff"}, nil} {
+	for _, args := range [][]string{{"--signoff"}, nil} {
+		f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
+		f.setenv("GH_FAIL", "/statuses/")
+		got := f.ci(args...)
+		assert.OK(t, got.code == 1)
+		assert.OK(t, got.stderr == "ci: signoff failed: gh: Not Found (HTTP 404)\n")
+		assert.OK(t, f.request() == nil)
+	}
+}
+
+func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup func(*signoffFixture)
+		want  string
+	}{
+		"request fails": {
+			setup: func(f *signoffFixture) { f.setenv("GH_FAIL", "/commits/") },
+			want:  "gh: Not Found (HTTP 404)",
+		},
+		"gh is missing": {
+			setup: func(f *signoffFixture) {
+				git, err := exec.LookPath("git")
+				must(f.t, err)
+				bin := f.t.TempDir()
+				must(f.t, os.Symlink(git, filepath.Join(bin, "git")))
+				f.setenv("PATH", bin)
+			},
+			want: `exec: "gh": executable file not found in $PATH`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
 			f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
-			f.setenv("GH_FAIL", request)
-			got := f.ci(args...)
+			c.setup(f)
+			want := "ci: no signoff: cannot check whether HEAD is pushed: " + c.want + "\n"
+
+			got := f.ci()
+			assert.OK(t, got.code == 0)
+			assert.OK(t, got.stderr == want)
+
+			got = f.ci("--signoff")
 			assert.OK(t, got.code == 1)
-			assert.OK(t, got.stderr == "ci: signoff failed: gh: Not Found (HTTP 404)\n")
+			assert.OK(t, got.stderr == want)
 			assert.OK(t, f.request() == nil)
-		}
+		})
 	}
 }

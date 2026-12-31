@@ -147,12 +147,7 @@ func run(args []string) int {
 		refusal = errors.New("only some of the steps were selected")
 	}
 	if refusal == nil {
-		err := checkPushed(conf.dir, g.start.head)
-		if err != nil && !errors.Is(err, errNotPushed) {
-			complain("signoff failed: %v", err)
-			return exitFailed
-		}
-		refusal = err
+		refusal = checkPushed(conf.dir, g.start.head)
 	}
 	if refusal != nil {
 		complain("no signoff: %v", refusal)
