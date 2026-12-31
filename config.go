@@ -264,7 +264,10 @@ func checkNodes(node *yaml.Node) error {
 	if node.Kind == yaml.MappingNode {
 		for i := 0; i < len(node.Content); i += 2 {
 			key := node.Content[i]
-			if tag := key.ShortTag(); tag != "!!str" && tag != "!!merge" && tag != "!!null" {
+			tag := key.ShortTag()
+			// The library reads any other key with the tag !!merge as a string.
+			merge := tag == "!!merge" && key.Value == "<<"
+			if tag != "!!str" && tag != "!!null" && !merge {
 				return fmt.Errorf("line %d: a key must be a string", key.Line)
 			}
 		}
