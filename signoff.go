@@ -93,7 +93,8 @@ func newGuard(dir string) *guard {
 }
 
 // check compares the working tree with the start of the run. Call it after
-// each step. The result also holds for the start of the next step.
+// each step, or after all steps of a parallel group. The result also holds for
+// the start of the next step or group.
 func (g *guard) check() {
 	if g.err != nil {
 		return

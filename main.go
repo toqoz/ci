@@ -1,4 +1,4 @@
-// Command ci runs the steps in ci.toml in order and reports the results.
+// Command ci runs the steps in ci.yaml, group by group, and reports the results.
 package main
 
 import (
@@ -13,14 +13,14 @@ import (
 
 const usage = `Usage: ci [options]
 
-Run the steps in ci.toml in order.
+Run the steps in ci.yaml, group by group.
 
 Options:
   --group NAME    run the steps in this group (repeatable)
   --step NAME     run this step (repeatable)
   --fail-fast     stop at the first failure
   --list          list the steps and exit
-  --config PATH   read this file instead of ci.toml
+  --config PATH   read this file instead of ci.yaml
   --signoff       set a commit status on HEAD if every step passes
   --no-signoff    do not sign off, even if the config enables it
   --help          show this help
@@ -106,28 +106,28 @@ func run(args []string) int {
 		complain("%v", err)
 		return exitUsage
 	}
-	steps, err := selectSteps(conf.Steps, opts.groups, opts.steps)
+	groups, err := selectSteps(conf.Groups, opts.groups, opts.steps)
 	if err != nil {
 		complain("%v", err)
 		return exitUsage
 	}
 	if opts.list {
-		printSteps(steps)
+		printSteps(groups)
 		return exitOK
 	}
 
-	signoff := conf.Signoff.Enabled
+	signoff := bool(conf.Signoff.Enabled)
 	if opts.signoff != nil {
 		signoff = *opts.signoff
 	}
 	var g *guard
-	afterStep := func() {}
+	check := func() {}
 	if signoff {
 		g = newGuard(conf.dir)
-		afterStep = g.check
+		check = g.check
 	}
 
-	report := runSteps(steps, conf.dir, opts.failFast, afterStep)
+	report := runGroups(groups, conf.dir, opts.failFast, check)
 	report.print()
 	if report.signal != 0 {
 		return 128 + int(report.signal)
@@ -143,7 +143,7 @@ func run(args []string) int {
 	}
 
 	refusal := g.err
-	if len(steps) < len(conf.Steps) {
+	if len(report.results) < countSteps(conf.Groups) {
 		refusal = errors.New("only some of the steps were selected")
 	}
 	if refusal == nil {
@@ -160,8 +160,8 @@ func run(args []string) int {
 	}
 
 	description := fmt.Sprintf("%d/%d steps passed in %s",
-		len(steps), len(steps), formatDuration(report.elapsed))
-	if err := postSignoff(conf.dir, g.start.head, conf.Signoff.Context, description); err != nil {
+		len(report.results), len(report.results), formatDuration(report.elapsed))
+	if err := postSignoff(conf.dir, g.start.head, string(conf.Signoff.Context), description); err != nil {
 		complain("signoff failed: %v", err)
 		return exitFailed
 	}
@@ -169,15 +169,13 @@ func run(args []string) int {
 	return exitOK
 }
 
-func printSteps(steps []step) {
-	for _, s := range steps {
-		if s.Group == "" {
-			fmt.Println(s.Name)
-		} else {
-			fmt.Printf("%s [%s]\n", s.Name, s.Group)
-		}
-		for line := range strings.Lines(s.Run.String()) {
-			fmt.Printf("    %s\n", strings.TrimRight(line, "\n"))
+func printSteps(groups []group) {
+	for _, g := range groups {
+		for _, s := range g.Steps {
+			fmt.Printf("%s [%s]\n", s.Name, g.Name)
+			for line := range strings.Lines(s.Run.String()) {
+				fmt.Printf("    %s\n", strings.TrimRight(line, "\n"))
+			}
 		}
 	}
 }

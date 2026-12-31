@@ -1,16 +1,16 @@
 # ci
 
-`ci` runs the steps in `ci.toml` on your machine, one after another, and prints which ones passed and how long each took.
+`ci` runs the steps in `ci.yaml` on your machine and prints which ones passed and how long each took.
+Steps run one after another, unless you let a group run several at the same time.
 If every step passes, it can set a commit status on `HEAD` so that a pull request shows the result.
 
 It follows two existing tools: `bin/ci` in Rails 8.1, and [gh-signoff](https://redirect.github.com/basecamp/gh-signoff).
-Unlike `bin/ci`, it reads a TOML file and does not depend on a language or framework.
+Unlike `bin/ci`, it reads a YAML file and does not depend on a language or framework.
 
 ## What it does not do
 
-- It does not read GitHub Actions workflows or emulate a runner.
 - It does not isolate steps. They run directly on your machine, with your tools and your environment variables.
-- It does not run steps in parallel.
+- It does not run steps on other machines.
 - It does not set `CI` or any other environment variable. If a step needs one, set it in `env`.
 
 ## Install
@@ -38,48 +38,70 @@ Signoff also needs an authenticated [GitHub CLI](https://cli.github.com/).
 
 ## Configure
 
-Put `ci.toml` in the root of your repository:
+Put `ci.yaml` in the root of your repository:
 
-```toml
-[[step]]
-name = "Lint"
-group = "web"
-run = "npm run lint"
-cwd = "web"
+```yaml
+groups:
+  - name: lint
+    steps:
+      - name: web lint
+        run: npm run lint
+        cwd: web
 
-[[step]]
-name = "Web tests"
-group = "web"
-run = "npm test"
-cwd = "web"
-env = { CI = "true" }
+  - name: test
+    parallel: 2
+    steps:
+      - name: web tests
+        run: npm test
+        cwd: web
+        env:
+          CI: "true"
+      - name: server tests
+        run: ["cargo", "test", "--workspace"]
+        timeout: 10m
 
-[[step]]
-name = "Server tests"
-run = ["cargo", "test", "--workspace"]
-timeout = 600
-
-[signoff]
-enabled = false
-context = "signoff"
+signoff:
+  enabled: false
+  context: signoff
 ```
 
-Each `[[step]]` accepts these keys:
+`groups` is a list with at least one group. Groups run one after another, in the order you write them.
+Each group accepts these keys:
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `name` | yes | A name that no other step uses, ignoring case. |
-| `run` | yes | A string runs in `/bin/sh -e`. An array runs directly, without a shell. |
-| `group` | no | A name shared by steps that you want to select together. |
+| `name` | yes | A name that no other group uses, ignoring case. |
+| `steps` | yes | A list with at least one step. |
+| `parallel` | no | How many steps of the group may run at the same time. An integer of 1 or more. The default is 1. |
+
+Each step accepts these keys:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | A name that no other step in the file uses, ignoring case. |
+| `run` | yes | A string runs in `/bin/sh -e`. A list of strings runs directly, without a shell. |
 | `cwd` | no | The working directory, relative to the config file. The default is the directory of the config file. |
-| `env` | no | Variables to add to the environment. |
-| `timeout` | no | A limit in seconds. When a step exceeds it, `ci` stops every process in the step's process group and the step fails. |
+| `env` | no | Variables to add to the environment. The values are strings, so quote numbers and `true`. |
+| `timeout` | no | A limit such as `90s` or `1h30m`, or a number of seconds. When a step exceeds it, `ci` stops every process in the step's process group and the step fails. |
+
+`signoff` is optional. See [Sign off a commit](#sign-off-a-commit).
 
 Because of `-e`, a script with several lines stops at the first line that fails.
 Steps cannot read from the terminal. Their standard input is empty.
-When `run` is an array and `env` sets `PATH`, `ci` looks for the program in that `PATH`.
+When `run` is a list and `env` sets `PATH`, `ci` looks for the program in that `PATH`.
 
-An unknown key is an error.
+An unknown key, a key without a value, and a value of the wrong type are errors.
+
+### Run steps in parallel
+
+In a group with `parallel: 2` or more, `ci` starts the steps in the order you write them and starts the next one when a running step finishes.
+The steps share the working tree, so they must not write to the same files.
+
+`ci` holds back the output of each step and prints it as one block when the step finishes, so the output of two steps never mixes.
+The blocks appear in the order in which the steps finish. Each block goes to standard output, including what the step wrote to standard error.
+Meanwhile, a terminal shows one line with the running steps and how long each has been running. Without a terminal, `ci` prints a line when a step starts.
+
+With `parallel: 1`, the output of a step appears while the step runs.
 
 ## Run
 
@@ -87,7 +109,7 @@ An unknown key is an error.
 ci
 ```
 
-Without `--config`, `ci` reads `ci.toml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.toml`.
+Without `--config`, `ci` reads `ci.yaml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.yaml`.
 If the config file is a symlink, its directory is that of the file it points to.
 A failed step does not stop the run unless you pass `--fail-fast`.
 
@@ -95,7 +117,7 @@ A failed step does not stop the run unless you pass `--fail-fast`.
 | --- | --- |
 | `--group NAME` | Run the steps in this group. Repeatable. |
 | `--step NAME` | Run this step. Repeatable. |
-| `--fail-fast` | Stop at the first failure. |
+| `--fail-fast` | Stop at the first failure. In a parallel group, this also stops the running steps, which count as interrupted. |
 | `--list` | List the steps and exit. |
 | `--config PATH` | Read this file instead. Steps run in its directory, and signoff applies to the repository that contains it. |
 | `--signoff`, `--no-signoff` | Turn signoff on or off, whatever the config says. |
@@ -108,11 +130,11 @@ The output ends with a summary:
 
 ```
 Summary
-  passed       Lint             1.84s
-  failed       Web tests        6.02s  exit 1
-  passed       Server tests    41.37s
-Failed: Web tests
-2/3 passed in 49.23s
+  passed       web lint         1.84s
+  failed       web tests        6.02s  exit 1
+  passed       server tests    41.37s
+Failed: web tests
+2/3 passed in 43.21s
 ```
 
 | Exit code | Meaning |
@@ -122,8 +144,8 @@ Failed: Web tests
 | 2 | The config or the command line is invalid. |
 | 128 + signal | A signal stopped the run. Ctrl-C gives 130. |
 
-Ctrl-C stops the current step, skips the rest, and prints the summary.
-If the step does not exit within 5 seconds, `ci` kills it. A second Ctrl-C kills it immediately.
+Ctrl-C stops the running steps, skips the rest, and prints the summary.
+If a step does not exit within 5 seconds, `ci` kills it. A second Ctrl-C kills it immediately.
 
 ## Sign off a commit
 
@@ -140,9 +162,9 @@ The status is named `signoff` unless you change `context`.
 
 - A step failed.
 - You selected only some of the steps.
-- The working tree had uncommitted or untracked files before the run or after any step. Ignored files do not count.
+- The working tree had uncommitted or untracked files before the run or at any later check. Ignored files do not count.
 - `HEAD` pointed to another commit at any time during the run, even if it moved back.
-- The reflog of `HEAD` is missing or empty, or it lost entries during the run. `ci` needs it to see a move that is undone within one step. Git creates this reflog unless `core.logAllRefUpdates` is `false`.
+- The reflog of `HEAD` is missing or empty, or it lost entries during the run. `ci` needs it to see a move that is undone between two checks. Git creates this reflog unless `core.logAllRefUpdates` is `false`.
 - The GitHub repository does not have the commit. `ci` asks GitHub, in the same repository that receives the status.
 - `ci` cannot ask GitHub, for example because `gh` is not installed, the network is down, or you do not have access.
 
@@ -150,7 +172,8 @@ With `--signoff`, each of these makes `ci` exit with 1.
 If only the config enables signoff, a failed step is the only one that does. You can still run some of the steps, or run with uncommitted changes, without an error.
 In both cases, `ci` exits with 1 if the request that sets the status fails.
 
-Do not edit files during a run. `ci` checks them between steps, so it does not see an edit that you undo before the step ends.
+`ci` checks the working tree and `HEAD` before the run and after each step. For a parallel group, it checks once after all steps of the group finish.
+Do not edit files during a run. `ci` does not see an edit that is undone before the next check.
 
 ### Require a signoff before merging
 
@@ -181,7 +204,7 @@ After you change `go.mod` or `go.sum`, update `vendorHash` in `flake.nix`:
 2. Run `nix build`. It fails and prints the correct hash after `got:`.
 3. Set `vendorHash` to that hash, and run `nix build` again.
 
-To run every step in this repository's own `ci.toml`:
+To run every step in this repository's own `ci.yaml`:
 
 ```sh
 go run .

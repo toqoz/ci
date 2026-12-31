@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,8 +52,15 @@ func newFixture(t *testing.T, config string) *fixture {
 	f.setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	f.setenv("GIT_CONFIG_NOSYSTEM", "1")
 	f.git("init", "-q", "-b", "main")
-	f.write("ci.toml", config)
+	f.write("ci.yaml", config)
 	return f
+}
+
+// oneStep returns a config with a single step. The lines of body are the keys
+// of the step other than its name.
+func oneStep(name, body string) string {
+	return "groups:\n  - name: Main\n    steps:\n      - name: " + name +
+		"\n        " + strings.ReplaceAll(body, "\n", "\n        ") + "\n"
 }
 
 func must(t *testing.T, err error) {
@@ -145,12 +153,13 @@ func matches(pattern, text string) bool {
 
 func TestRunsStepsInOrder(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "One"
-run = "echo first; echo oops >&2"
-[[step]]
-name = "Two"
-run = ["echo", "$HOME and *"]
+groups:
+  - name: Main
+    steps:
+      - name: One
+        run: echo first; echo oops >&2
+      - name: Two
+        run: ["echo", "$HOME and *"]
 `)
 	got := f.ci()
 	assert.OK(t, got.code == 0)
@@ -163,15 +172,15 @@ run = ["echo", "$HOME and *"]
 
 func TestContinuesAfterFailure(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "Bad"
-run = "exit 7"
-[[step]]
-name = "Killed"
-run = "kill -KILL $$"
-[[step]]
-name = "Good"
-run = "echo reached"
+groups:
+  - name: Main
+    steps:
+      - name: Bad
+        run: exit 7
+      - name: Killed
+        run: kill -KILL $$
+      - name: Good
+        run: echo reached
 `)
 	got := f.ci()
 	assert.OK(t, got.code == 1)
@@ -183,12 +192,13 @@ run = "echo reached"
 
 func TestFailFast(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "Bad"
-run = "false"
-[[step]]
-name = "Later"
-run = "echo reached"
+groups:
+  - name: Main
+    steps:
+      - name: Bad
+        run: 'false'
+      - name: Later
+        run: echo reached
 `)
 	got := f.ci("--fail-fast")
 	assert.OK(t, got.code == 1)
@@ -197,7 +207,7 @@ run = "echo reached"
 }
 
 func TestScriptStopsAtFirstFailingLine(t *testing.T) {
-	f := newFixture(t, "[[step]]\nname = 'Script'\nrun = '''\nfalse\necho reached\n'''\n")
+	f := newFixture(t, oneStep("Script", "run: |\n  false\n  echo reached"))
 	got := f.ci()
 	assert.OK(t, got.code == 1)
 	assert.OK(t, !strings.Contains(got.stdout, "reached"))
@@ -205,16 +215,16 @@ func TestScriptStopsAtFirstFailingLine(t *testing.T) {
 
 func TestStepThatCannotStartFails(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "No command"
-run = ["ci-test-no-such-command"]
-[[step]]
-name = "No directory"
-run = "true"
-cwd = "missing"
-[[step]]
-name = "Good"
-run = "true"
+groups:
+  - name: Main
+    steps:
+      - name: No command
+        run: ["ci-test-no-such-command"]
+      - name: No directory
+        run: 'true'
+        cwd: missing
+      - name: Good
+        run: 'true'
 `)
 	got := f.ci()
 	assert.OK(t, got.code == 1)
@@ -223,14 +233,16 @@ run = "true"
 
 func TestCwdEnvAndStdin(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "With"
-run = 'echo "$(basename "$PWD") $CI"'
-cwd = "sub"
-env = { CI = "true" }
-[[step]]
-name = "Without"
-run = 'cat; echo "$(basename "$PWD") ${CI-unset}"'
+groups:
+  - name: Main
+    steps:
+      - name: With
+        run: echo "$(basename "$PWD") $CI"
+        cwd: sub
+        env:
+          CI: "true"
+      - name: Without
+        run: cat; echo "$(basename "$PWD") ${CI-unset}"
 `)
 	must(t, os.Mkdir(filepath.Join(f.repo, "sub"), 0o755))
 	got := f.ci()
@@ -241,21 +253,22 @@ run = 'cat; echo "$(basename "$PWD") ${CI-unset}"'
 
 func TestFindsProgramInStepPath(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "Step PATH"
-run = ["tool", "a b"]
-env = { PATH = "tools:/usr/bin:/bin" }
-[[step]]
-name = "Own PATH"
-run = ["tool"]
-[[step]]
-name = "Not in step PATH"
-run = ["tool"]
-env = { PATH = "/usr/bin:/bin" }
-[[step]]
-name = "Relative to cwd"
-run = ["./tool"]
-cwd = "tools"
+groups:
+  - name: Main
+    steps:
+      - name: Step PATH
+        run: ["tool", "a b"]
+        env:
+          PATH: "tools:/usr/bin:/bin"
+      - name: Own PATH
+        run: ["tool"]
+      - name: Not in step PATH
+        run: ["tool"]
+        env:
+          PATH: "/usr/bin:/bin"
+      - name: Relative to cwd
+        run: ["./tool"]
+        cwd: tools
 `)
 	bin := t.TempDir()
 	must(t, os.Mkdir(filepath.Join(f.repo, "tools"), 0o755))
@@ -282,14 +295,14 @@ func TestStepPathsFollowSymlinks(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(f.repo, "tool"), []byte("#!/bin/sh\necho wrong\n"), 0o755))
 
 	for name, step := range map[string]string{
-		"cwd":           "run = ['./tool']\ncwd = 'link/..'",
-		"absolute cwd":  "run = ['./tool']\ncwd = '" + f.repo + "/link/..'",
-		"PATH":          "run = ['tool']\nenv = { PATH = 'link/..:/usr/bin:/bin' }",
-		"absolute PATH": "run = ['tool']\nenv = { PATH = '" + f.repo + "/link/..:/usr/bin:/bin' }",
-		"cwd and PATH":  "run = ['tool']\ncwd = 'link'\nenv = { PATH = '..:/usr/bin:/bin' }",
+		"cwd":           "run: [./tool]\ncwd: 'link/..'",
+		"absolute cwd":  "run: [./tool]\ncwd: '" + f.repo + "/link/..'",
+		"PATH":          "run: [tool]\nenv: { PATH: 'link/..:/usr/bin:/bin' }",
+		"absolute PATH": "run: [tool]\nenv: { PATH: '" + f.repo + "/link/..:/usr/bin:/bin' }",
+		"cwd and PATH":  "run: [tool]\ncwd: 'link'\nenv: { PATH: '..:/usr/bin:/bin' }",
 	} {
 		t.Run(name, func(t *testing.T) {
-			f.write("ci.toml", "[[step]]\nname = 'Tool'\n"+step+"\n")
+			f.write("ci.yaml", oneStep("Tool", step))
 			got := f.ci()
 			assert.OK(t, got.code == 0)
 			assert.OK(t, strings.Contains(got.stdout, "\nright\n"))
@@ -298,11 +311,11 @@ func TestStepPathsFollowSymlinks(t *testing.T) {
 }
 
 func TestFindsConfig(t *testing.T) {
-	f := newFixture(t, "[[step]]\nname = 'Where'\nrun = 'basename \"$PWD\"'\n")
+	f := newFixture(t, oneStep("Where", `run: basename "$PWD"`))
 	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))
-	f.write("sub/ci.toml", "[[step]]\nname = 'Sub'\nrun = 'true'\n")
+	f.write("sub/ci.yaml", oneStep("Sub", "run: 'true'"))
 	f.git("init", "-q", "inner")
-	f.write("other.toml", "[[step]]\nname = 'Other'\nrun = 'true'\n")
+	f.write("other.yaml", oneStep("Other", "run: 'true'"))
 
 	// The config in the root wins over the one in the current directory.
 	got := f.ciIn("sub")
@@ -313,42 +326,43 @@ func TestFindsConfig(t *testing.T) {
 	// The search does not leave the repository.
 	got = f.ciIn("inner")
 	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, "inner/ci.toml: no such file"))
+	assert.OK(t, strings.Contains(got.stderr, "inner/ci.yaml: no such file"))
 
 	got = f.ciIn("..")
 	assert.OK(t, got.code == 2)
 	assert.OK(t, strings.Contains(got.stderr, "cannot find the repository root"))
 
-	got = f.ci("--config", "other.toml", "--list")
+	got = f.ci("--config", "other.yaml", "--list")
 	assert.OK(t, got.code == 0)
-	assert.OK(t, got.stdout == "Other\n    true\n")
+	assert.OK(t, got.stdout == "Other [Main]\n    true\n")
 
-	got = f.ci("--config", "missing.toml")
+	got = f.ci("--config", "missing.yaml")
 	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, "missing.toml"))
+	assert.OK(t, strings.Contains(got.stderr, "missing.yaml"))
 }
 
 func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
-	f := newFixture(t, "[[step]]\nname = 'Neighbor'\nrun = 'true'\n")
+	f := newFixture(t, oneStep("Neighbor", "run: 'true'"))
 	for _, name := range []string{"repo ", "repo\n"} {
 		f.git("init", "-q", "../"+name)
-		f.write("../"+name+"/ci.toml", "[[step]]\nname = 'Own'\nrun = 'true'\n")
+		f.write("../"+name+"/ci.yaml", oneStep("Own", "run: 'true'"))
 		got := f.ciIn("../"+name, "--list")
 		assert.OK(t, got.code == 0)
-		assert.OK(t, got.stdout == "Own\n    true\n")
+		assert.OK(t, got.stdout == "Own [Main]\n    true\n")
 	}
 }
 
 func TestTimeoutStopsProcessGroup(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "Slow"
-run = "sleep 60 & echo $! > pid; wait"
-timeout = 1
-[[step]]
-name = "Next"
-run = "echo reached"
-timeout = 30.5
+groups:
+  - name: Main
+    steps:
+      - name: Slow
+        run: sleep 60 & echo $! > pid; wait
+        timeout: 1
+      - name: Next
+        run: echo reached
+        timeout: 30.5
 `)
 	started := time.Now()
 	got := f.ci()
@@ -362,10 +376,12 @@ timeout = 30.5
 
 func TestTimeoutKillsStepThatIgnoresSIGTERM(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "Stubborn"
-run = "trap '' TERM; sleep 60 & echo $! > pid; wait"
-timeout = 0.5
+groups:
+  - name: Main
+    steps:
+      - name: Stubborn
+        run: trap '' TERM; sleep 60 & echo $! > pid; wait
+        timeout: 0.5
 `)
 	started := time.Now()
 	got := f.ci()
@@ -378,18 +394,18 @@ func TestSignalStopsRun(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			f := newFixture(t, `
-[[step]]
-name = "Slow"
-run = '''
-trap 'echo cleaned up; exit 1' INT TERM
-sleep 60 &
-echo $! > pid
-touch started
-while :; do sleep 0.1; done
-'''
-[[step]]
-name = "Later"
-run = "echo reached"
+groups:
+  - name: Main
+    steps:
+      - name: Slow
+        run: |
+          trap 'echo cleaned up; exit 1' INT TERM
+          sleep 60 &
+          echo $! > pid
+          touch started
+          while :; do sleep 0.1; done
+      - name: Later
+        run: echo reached
 `)
 			cmd, stdout, _ := f.command(".")
 			must(t, cmd.Start())
@@ -415,18 +431,17 @@ run = "echo reached"
 
 func TestSelect(t *testing.T) {
 	f := newFixture(t, `
-[[step]]
-name = "Lint"
-group = "Style"
-run = "true"
-[[step]]
-name = "Unit"
-group = "Test"
-run = "true"
-[[step]]
-name = "Unit slow"
-group = "Test"
-run = ["true", "a b"]
+groups:
+  - name: Style
+    steps:
+      - name: Lint
+        run: 'true'
+  - name: Test
+    steps:
+      - name: Unit
+        run: 'true'
+      - name: Unit slow
+        run: ["true", "a b"]
 `)
 	const (
 		lint = "Lint [Style]\n    true\n"
@@ -465,7 +480,7 @@ run = ["true", "a b"]
 }
 
 func TestInvalidCommandLine(t *testing.T) {
-	f := newFixture(t, "[[step]]\nname = 'A'\nrun = 'true'\n")
+	f := newFixture(t, oneStep("A", "run: 'true'"))
 	for _, args := range [][]string{{"--unknown"}, {"A"}, {"--step"}} {
 		got := f.ci(args...)
 		assert.OK(t, got.code == 2)
@@ -475,43 +490,134 @@ func TestInvalidCommandLine(t *testing.T) {
 }
 
 func TestInvalidConfig(t *testing.T) {
-	const valid = "[[step]]\nname = 'A'\nrun = 'true'\n"
+	const (
+		group = "groups:\n  - name: G\n"
+		valid = group + "    steps:\n      - name: A\n        run: ls\n"
+		key   = "        " // Indentation of another key in step A.
+	)
 	for config, want := range map[string]string{
-		"":                                             "at least one [[step]]",
-		"[[step]\n":                                    "ci.toml",
-		"[[step]]\nname = 'A'\n":                       "run is required",
-		"[[step]]\nrun = 'true'\n":                     "name is required",
-		"[[step]]\nname = 'A'\nrun = []\n":             "run is required",
-		"[[step]]\nname = 'A'\nrun = 1\n":              "run must be",
-		"[[step]]\nname = 'A'\nrun = ['a',1]":          "run must be",
-		valid + "timout = 3\n":                         `unknown key "step.timout"`,
-		valid + "timeout = 0\n":                        "timeout must be",
-		valid + "timeout = 1e-10\n":                    "timeout must be",
-		valid + "timeout = inf\n":                      "timeout must be",
-		valid + "timeout = nan\n":                      "timeout must be",
-		valid + "timeout = true\n":                     "timeout",
-		valid + "env = { N = 1 }\n":                    "env",
-		valid + "[[step]]\nname = 'a'\nrun = 'true'\n": "another step has the same name",
-		valid + "[signoff]\nenabled = 1\n":             "enabled",
-		valid + "[signoff]\ncontext = ''\n":            "context must not be empty",
-		valid + "[other]\n":                            `unknown key "other"`,
+		"":                              "at least one group is required",
+		"# Empty\n":                     "at least one group is required",
+		"groups: []\n":                  "at least one group is required",
+		"groups: [\n":                   "ci.yaml: yaml: line ",
+		"groups: 1\n":                   "line 1: cannot unmarshal",
+		"groups:\n":                     "line 1: a value is missing or null",
+		group:                           `group "G": at least one step is required`,
+		group + "    steps: []\n":       `group "G": at least one step is required`,
+		"groups:\n  - steps: []\n":      "group 1: name is required",
+		oneStep("A", "cwd: ."):          `step "A": run is required`,
+		oneStep("A", "run: []"):         `step "A": run is required`,
+		oneStep("A", "run: 1"):          "line 5: run must be a string or a list of strings",
+		oneStep("A", "run: true"):       "line 5: run must be",
+		oneStep("A", "run: {a: b}"):     "line 5: run must be",
+		oneStep("A", "run: [a, 1]"):     "line 5: run must be",
+		oneStep("A", "run: [a, [b]]"):   "line 5: run must be",
+		oneStep("1", "run: ls"):         `line 4: expected a string, not "1"`,
+		oneStep("' '", "run: ls"):       `group "Main": step 1: name is required`,
+		oneStep("A", "run: ls\ncwd:"):   "line 6: a value is missing or null",
+		oneStep("A", "run: ls\nrun: w"): "line 6: mapping key \"run\" already defined at line 5",
+
+		valid + key + "timout: 3\n":      "ci.yaml: line 6: field timout not found\n",
+		valid + key + "group: G\n":       "line 6: field group not found\n",
+		valid + "    paralel: 2\n":       "line 6: field paralel not found\n",
+		valid + "    groups: []\n":       "line 6: field groups not found\n",
+		valid + "other: {}\n":            "line 6: field other not found\n",
+		valid + "signoff:\n  on: true\n": "line 7: field on not found\n",
+
+		valid + key + "timeout: 0\n":                           "line 6: timeout must be",
+		valid + key + "timeout: -1s\n":                         "line 6: timeout must be",
+		valid + key + "timeout: 1e-10\n":                       "line 6: timeout must be",
+		valid + key + "timeout: 1e300\n":                       "line 6: timeout must be",
+		valid + key + "timeout: .inf\n":                        "line 6: timeout must be",
+		valid + key + "timeout: .nan\n":                        "line 6: timeout must be",
+		valid + key + "timeout: true\n":                        "line 6: timeout must be",
+		valid + key + "timeout: soon\n":                        "line 6: timeout must be",
+		valid + key + "timeout: [1]\n":                         "line 6: timeout must be",
+		valid + key + "env: {N: 1}\n":                          `line 6: expected a string, not "1"`,
+		valid + key + "env: {N: true}\n":                       `line 6: expected a string, not "true"`,
+		valid + key + "env: [N]\n":                             "line 6: cannot unmarshal",
+		valid + key + "cwd: [a]\n":                             "line 6: expected a string",
+		valid + "      - {name: a, run: ls}\n":                 `step "a": another step has the same name`,
+		valid + "  - {name: g, steps: [{name: B, run: ls}]}\n": `group "g": another group has the same name`,
+		valid + "  - {name: H, steps: [{name: a, run: ls}]}\n": `step "a": another step has the same name`,
+
+		valid + "    parallel: 0\n":     `group "G": parallel must be at least 1`,
+		valid + "    parallel: -2\n":    `group "G": parallel must be at least 1`,
+		valid + "    parallel: 2.5\n":   `line 6: expected an integer, not "2.5"`,
+		valid + "    parallel: \"2\"\n": `line 6: expected an integer, not "2"`,
+		valid + "    parallel: true\n":  `line 6: expected an integer, not "true"`,
+		valid + "    parallel:\n":       "line 6: a value is missing or null",
+
+		valid + "signoff:\n  enabled: 1\n":   `line 7: expected true or false, not "1"`,
+		valid + "signoff:\n  enabled: yes\n": `line 7: expected true or false, not "yes"`,
+		valid + "signoff:\n  context: ''\n":  "context must not be empty",
+		valid + "---\n" + valid:              "only one YAML document is allowed",
 	} {
 		t.Run(want, func(t *testing.T) {
 			got := newFixture(t, config).ci()
 			assert.OK(t, got.code == 2)
 			assert.OK(t, got.stdout == "")
+			assert.OK(t, strings.HasPrefix(got.stderr, "ci: "))
 			assert.OK(t, strings.Contains(got.stderr, want))
 		})
 	}
 }
 
+func TestDecodesConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ci.yaml")
+	must(t, os.WriteFile(path, []byte(`
+groups:
+  - name: lint
+    steps:
+      - name: fmt
+        run: go vet ./...
+  - name: test
+    parallel: 2
+    steps:
+      - name: unit
+        run: |
+          one
+          two
+        timeout: 1.5
+        env: &env
+          FOO: bar
+      - name: other
+        run: ["sh", "-c", "echo hi"]
+        cwd: sub
+        timeout: 20m
+        env:
+          <<: *env
+          NUMBER: "1"
+signoff:
+  enabled: true
+  context: local
+`), 0o644))
+	c, err := loadConfig(path)
+	must(t, err)
+	assert.Require(t, len(c.Groups) == 2)
+	lint, test := c.Groups[0], c.Groups[1]
+	assert.OK(t, lint.Name == "lint" && lint.limit() == 1 && len(lint.Steps) == 1)
+	assert.OK(t, lint.Steps[0].Run.script == "go vet ./...")
+	assert.OK(t, lint.Steps[0].Timeout.limit == 0)
+	assert.Require(t, test.Name == "test" && test.limit() == 2 && len(test.Steps) == 2)
+	unit, other := test.Steps[0], test.Steps[1]
+	assert.OK(t, unit.Run.script == "one\ntwo\n")
+	assert.OK(t, unit.Timeout.limit == 1500*time.Millisecond)
+	assert.OK(t, slices.Equal(other.Run.args, []string{"sh", "-c", "echo hi"}))
+	assert.OK(t, other.Cwd == "sub")
+	assert.OK(t, other.Timeout.limit == 20*time.Minute)
+	assert.OK(t, maps.Equal(other.Env, map[text]text{"FOO": "bar", "NUMBER": "1"}))
+	assert.OK(t, c.Signoff == signoffConfig{Enabled: true, Context: "local"})
+}
+
 const signoffSteps = `
-[[step]]
-name = "A"
-run = 'eval "$STEP_A"'
-[[step]]
-name = "B"
-run = 'eval "$STEP_B"'
+groups:
+  - name: Main
+    steps:
+      - name: A
+        run: eval "$STEP_A"
+      - name: B
+        run: eval "$STEP_B"
 `
 
 // fakeGH answers commit requests from the repository in GH_ORIGIN and records
@@ -559,7 +665,7 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	f.setenv("GH_ORIGIN", origin)
 	f.git("init", "-q", "--bare", origin)
 	f.git("remote", "add", "origin", origin)
-	f.git("add", "ci.toml")
+	f.git("add", "ci.yaml")
 	f.git("commit", "-q", "-m", "Add config")
 	f.git("commit", "-q", "--allow-empty", "-m", "Second")
 	f.git("push", "-q", "origin", "main")
@@ -604,7 +710,7 @@ func TestSignoffIsOffByDefault(t *testing.T) {
 }
 
 func TestSignoffFromConfig(t *testing.T) {
-	f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\ncontext = 'ci/local'\n")
+	f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n  context: ci/local\n")
 	got := f.ci("--no-signoff")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, f.request() == nil)
@@ -715,20 +821,51 @@ func TestSignoffRefused(t *testing.T) {
 	}
 }
 
+func TestSignoffChecksParallelGroup(t *testing.T) {
+	config := strings.Replace(signoffSteps, "    steps:", "    parallel: 2\n    steps:", 1)
+	const dirty = "the working tree had uncommitted changes after a step"
+	for name, c := range map[string]struct{ stepB, want string }{
+		"clean":      {"true", ""},
+		"dirtied":    {"touch new.txt", dirty},
+		"moved HEAD": {"git checkout -q --detach HEAD~ && git checkout -q main", "HEAD moved during the run"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, config)
+			f.setenv("STEP_B", c.stepB)
+			got := f.ci("--signoff")
+			if c.want == "" {
+				assert.OK(t, got.code == 0)
+				assert.OK(t, f.request() != nil)
+				return
+			}
+			assert.OK(t, got.code == 1)
+			assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "+c.want))
+			assert.OK(t, f.request() == nil)
+		})
+	}
+
+	// A later group must not hide what the parallel group left behind.
+	f := newSignoffFixture(t, config+"  - {name: Later, steps: [{name: C, run: rm new.txt}]}\n")
+	f.setenv("STEP_B", "touch new.txt")
+	got := f.ci("--signoff")
+	assert.OK(t, got.code == 1)
+	assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "+dirty))
+}
+
 func TestConfigPathWithSymlink(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
-	const where = "[[step]]\nname = 'Where'\nrun = 'pwd -P'\n"
+	where := oneStep("Where", "run: pwd -P")
 	must(t, os.MkdirAll(filepath.Join(f.repo, "..", "other", "sub"), 0o755))
-	f.write("../other/extra.toml", where)
+	f.write("../other/extra.yaml", where)
 	must(t, os.Symlink("../other/sub", filepath.Join(f.repo, "link")))
-	must(t, os.Symlink("../other/extra.toml", filepath.Join(f.repo, "extra-link.toml")))
+	must(t, os.Symlink("../other/extra.yaml", filepath.Join(f.repo, "extra-link.yaml")))
 	f.git("add", ".")
 	f.git("commit", "-q", "-m", "Add symlinks")
 	f.git("push", "-q", "origin", "main")
 	other, err := filepath.EvalSymlinks(filepath.Join(f.repo, "..", "other"))
 	must(t, err)
 
-	// The system opens other/extra.toml for each path. The steps have to run
+	// The system opens other/extra.yaml for each path. The steps have to run
 	// there, and ci must not sign off the repository it was started in.
 	check := func(got outcome) {
 		t.Helper()
@@ -737,17 +874,17 @@ func TestConfigPathWithSymlink(t *testing.T) {
 		assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "))
 		assert.OK(t, f.request() == nil)
 	}
-	check(f.ci("--signoff", "--config", "link/../extra.toml"))
-	check(f.ci("--signoff", "--config", f.repo+"/link/../extra.toml"))
-	check(f.ci("--signoff", "--config", "extra-link.toml"))
+	check(f.ci("--signoff", "--config", "link/../extra.yaml"))
+	check(f.ci("--signoff", "--config", f.repo+"/link/../extra.yaml"))
+	check(f.ci("--signoff", "--config", "extra-link.yaml"))
 
 	// A shell sets PWD to the path with the symlink.
 	f.setenv("PWD", filepath.Join(f.repo, "link"))
-	check(f.ciIn("link", "--signoff", "--config", "../extra.toml"))
+	check(f.ciIn("link", "--signoff", "--config", "../extra.yaml"))
 }
 
 func TestSignoffRefusedFromConfigIsNotAnError(t *testing.T) {
-	f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
+	f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n")
 	got := f.ci("--step", "A")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, got.stderr == "ci: no signoff: only some of the steps were selected\n")
@@ -756,7 +893,7 @@ func TestSignoffRefusedFromConfigIsNotAnError(t *testing.T) {
 
 func TestSignoffRequestFails(t *testing.T) {
 	for _, args := range [][]string{{"--signoff"}, nil} {
-		f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
+		f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n")
 		f.setenv("GH_FAIL", "/statuses/")
 		got := f.ci(args...)
 		assert.OK(t, got.code == 1)
@@ -786,7 +923,7 @@ func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
+			f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n")
 			c.setup(f)
 			want := "ci: no signoff: cannot check whether HEAD is pushed: " + c.want + "\n"
 
