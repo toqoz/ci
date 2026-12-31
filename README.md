@@ -88,6 +88,7 @@ ci
 ```
 
 Without `--config`, `ci` reads `ci.toml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.toml`.
+If the config file is a symlink, its directory is that of the file it points to.
 A failed step does not stop the run unless you pass `--fail-fast`.
 
 | Option | Meaning |
@@ -96,7 +97,7 @@ A failed step does not stop the run unless you pass `--fail-fast`.
 | `--step NAME` | Run this step. Repeatable. |
 | `--fail-fast` | Stop at the first failure. |
 | `--list` | List the steps and exit. |
-| `--config PATH` | Read this file instead of `ci.toml`. |
+| `--config PATH` | Read this file instead. Steps run in its directory, and signoff applies to the repository that contains it. |
 | `--signoff`, `--no-signoff` | Turn signoff on or off, whatever the config says. |
 
 `--group` and `--step` match the whole name and ignore case.

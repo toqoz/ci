@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -98,16 +99,31 @@ func findConfig() (string, error) {
 	return filepath.Join(root, configName), nil
 }
 
+// resolvePath returns the absolute path of the file that the system opens for
+// path. filepath.Abs is not enough: it removes ".." together with the symlink
+// before it, but the system follows the symlink first.
+func resolvePath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		dir, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// Do not use filepath.Join here. It also removes "..".
+		path = dir + "/" + path
+	}
+	return filepath.EvalSymlinks(path)
+}
+
 func loadConfig(path string) (*config, error) {
-	abs, err := filepath.Abs(path)
+	resolved, err := resolvePath(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}
 	c := &config{
 		Signoff: signoffConfig{Context: "signoff"},
-		dir:     filepath.Dir(abs),
+		dir:     filepath.Dir(resolved),
 	}
-	meta, err := toml.DecodeFile(path, c)
+	meta, err := toml.DecodeFile(resolved, c)
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}

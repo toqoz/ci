@@ -689,6 +689,37 @@ func TestSignoffRefused(t *testing.T) {
 	}
 }
 
+func TestConfigPathWithSymlink(t *testing.T) {
+	f := newSignoffFixture(t, signoffSteps)
+	const where = "[[step]]\nname = 'Where'\nrun = 'pwd -P'\n"
+	must(t, os.MkdirAll(filepath.Join(f.repo, "..", "other", "sub"), 0o755))
+	f.write("../other/extra.toml", where)
+	must(t, os.Symlink("../other/sub", filepath.Join(f.repo, "link")))
+	must(t, os.Symlink("../other/extra.toml", filepath.Join(f.repo, "extra-link.toml")))
+	f.git("add", ".")
+	f.git("commit", "-q", "-m", "Add symlinks")
+	f.git("push", "-q", "origin", "main")
+	other, err := filepath.EvalSymlinks(filepath.Join(f.repo, "..", "other"))
+	must(t, err)
+
+	// The system opens other/extra.toml for each path. The steps have to run
+	// there, and ci must not sign off the repository it was started in.
+	check := func(got outcome) {
+		t.Helper()
+		assert.OK(t, got.code == 1)
+		assert.OK(t, strings.Contains(got.stdout, "\n"+other+"\n"))
+		assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "))
+		assert.OK(t, f.request() == nil)
+	}
+	check(f.ci("--signoff", "--config", "link/../extra.toml"))
+	check(f.ci("--signoff", "--config", f.repo+"/link/../extra.toml"))
+	check(f.ci("--signoff", "--config", "extra-link.toml"))
+
+	// A shell sets PWD to the path with the symlink.
+	f.setenv("PWD", filepath.Join(f.repo, "link"))
+	check(f.ciIn("link", "--signoff", "--config", "../extra.toml"))
+}
+
 func TestSignoffRefusedFromConfigIsNotAnError(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
 	got := f.ci("--step", "A")
