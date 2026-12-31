@@ -405,3 +405,29 @@ func TestStalledOutputDoesNotHoldFileDescriptors(t *testing.T) {
 	assert.OK(t, strings.Contains(string(rest), "] Step 55\noutput 55\n<== passed"))
 	assert.OK(t, isEmpty(t, tmp))
 }
+
+func TestSignoffChecksBeforeGroupStarts(t *testing.T) {
+	for name, limit := range map[string]int{"parallel": 2, "sequential": 1} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, parallelConfig(2, "Big", big)+fmt.Sprintf(`
+  - name: Next
+    parallel: %d
+    steps:
+      - {name: Move, run: mv new.txt ../moved.txt}
+`, limit))
+			cmd, _, stderr := f.command(".", "--signoff")
+			stdout := f.stall(cmd)
+			// Let ci finish the check after the first group. The output of that
+			// group still keeps the next one from starting.
+			time.Sleep(2 * time.Second)
+			f.write("new.txt", "")
+			_, err := io.Copy(io.Discard, stdout)
+			must(t, err)
+			cmd.Wait()
+			assert.OK(t, f.exists("../moved.txt"))
+			assert.OK(t, cmd.ProcessState.ExitCode() == 1)
+			assert.OK(t, stderr.String() == "ci: no signoff: the working tree had uncommitted changes during the run\n")
+			assert.OK(t, f.request() == nil)
+		})
+	}
+}

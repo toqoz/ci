@@ -97,7 +97,7 @@ type runner struct {
 	dir      string
 	failFast bool
 	signals  chan os.Signal
-	// check runs after each step, or after all steps of a parallel group.
+	// check runs before and after each step or parallel group.
 	check func()
 	// abort is closed when a failure stops the run because of --fail-fast.
 	abort   chan struct{}
@@ -106,8 +106,8 @@ type runner struct {
 	report
 }
 
-// runGroups runs the groups in order. It calls check whenever steps have
-// finished and no other step is running.
+// runGroups runs the groups in order. It calls check before and after each step
+// or parallel group, while no step is running.
 func runGroups(groups []group, dir string, failFast bool, check func()) report {
 	r := &runner{dir: dir, failFast: failFast, check: check, signals: make(chan os.Signal, 2), abort: make(chan struct{})}
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
@@ -183,13 +183,15 @@ func (r *runner) runSequential(first, end int) {
 			return
 		}
 		fmt.Print(r.header(i))
+		// Printing can take any amount of time, so check on both sides of it.
+		r.check()
 		p := startStep(r.results[i].step, r.dir, os.Stdout, os.Stderr)
 		r.results[i], r.signal = p.wait(r.signals, nil, func() {})
+		r.check()
 		if r.results[i].status != passed {
 			r.fail()
 		}
 		fmt.Print(r.footer(i))
-		r.check()
 	}
 }
 

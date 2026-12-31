@@ -92,9 +92,8 @@ func newGuard(dir string) *guard {
 	return g
 }
 
-// check compares the working tree with the start of the run. Call it after
-// each step, or after all steps of a parallel group. The result also holds for
-// the start of the next step or group.
+// check compares the working tree with the start of the run. Call it
+// immediately before a step or a parallel group starts, and after it finishes.
 func (g *guard) check() {
 	if g.err != nil {
 		return
@@ -104,7 +103,7 @@ func (g *guard) check() {
 		err = now.checkHead(g.start)
 	}
 	if err == nil && now.dirty {
-		err = errors.New("the working tree had uncommitted changes after a step")
+		err = errors.New("the working tree had uncommitted changes during the run")
 	}
 	g.err = err
 }

@@ -171,7 +171,7 @@ With `--signoff`, each of these makes `ci` exit with 1.
 If only the config enables signoff, a failed step is the only one that does. You can still run some of the steps, or run with uncommitted changes, without an error.
 In both cases, `ci` exits with 1 if the request that sets the status fails.
 
-`ci` checks the working tree and `HEAD` before the run and after each step. For a parallel group, it checks once after all steps of the group finish.
+`ci` checks the working tree and `HEAD` immediately before each step starts and after it finishes. For a parallel group, it checks before the first step starts and after all steps finish.
 Do not edit files during a run. `ci` does not see an edit that is undone before the next check.
 
 ### Require a signoff before merging

@@ -82,6 +82,7 @@ func (r *runner) runParallel(first, end, limit int) {
 		tick = ticker.C
 	}
 
+	r.check() // Printing the previous group can take any amount of time.
 	next := first
 	for {
 		// Handle everything that has happened before starting another step.

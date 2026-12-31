@@ -772,10 +772,10 @@ func TestSignoffRefused(t *testing.T) {
 		"partial run":     {args: []string{"--step", "A"}, want: "only some of the steps were selected"},
 		"untracked file":  {setup: []func(*signoffFixture){untracked}, want: "had uncommitted changes when the run started"},
 		"cleaned by step": {setup: []func(*signoffFixture){untracked, stepB("rm new.txt")}, want: "had uncommitted changes when the run started"},
-		"dirtied by step": {setup: []func(*signoffFixture){stepB("touch new.txt")}, want: "the working tree had uncommitted changes after a step"},
+		"dirtied by step": {setup: []func(*signoffFixture){stepB("touch new.txt")}, want: "the working tree had uncommitted changes during the run"},
 		"dirtied and cleaned by steps": {
 			setup: []func(*signoffFixture){stepA("touch new.txt"), stepB("rm new.txt")},
-			want:  "the working tree had uncommitted changes after a step",
+			want:  "the working tree had uncommitted changes during the run",
 		},
 		"HEAD moved and restored by steps": {
 			setup: []func(*signoffFixture){stepA("git checkout -q --detach HEAD~"), stepB("git checkout -q main")},
@@ -853,7 +853,7 @@ func TestSignoffRefused(t *testing.T) {
 
 func TestSignoffChecksParallelGroup(t *testing.T) {
 	config := strings.Replace(signoffSteps, "    steps:", "    parallel: 2\n    steps:", 1)
-	const dirty = "the working tree had uncommitted changes after a step"
+	const dirty = "the working tree had uncommitted changes during the run"
 	for name, c := range map[string]struct{ stepB, want string }{
 		"clean":      {"true", ""},
 		"dirtied":    {"touch new.txt", dirty},
