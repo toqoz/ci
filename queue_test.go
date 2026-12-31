@@ -242,9 +242,6 @@ func TestRepairsWorktree(t *testing.T) {
 			must(f.t, os.WriteFile(filepath.Join(dir, "index.lock"), nil, 0o644))
 		},
 		"deleted": func(f *fixture) { must(f.t, os.RemoveAll(f.tree())) },
-		"unregistered": func(f *fixture) {
-			must(f.t, os.RemoveAll(filepath.Join(f.repo, ".git", "worktrees")))
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, oneStep("A", "run: test -e ci.yaml"))
@@ -346,13 +343,11 @@ func TestSignalToRunner(t *testing.T) {
 	f.waitReady()
 	second := f.enqueue()
 	must(t, syscall.Kill(f.runnerPID(), syscall.SIGINT))
-	assert.OK(t, eventually(func() bool { return f.record(first).State == finished && !f.runnerActive() }))
+	assert.OK(t, eventually(func() bool { return f.record(first).State == finished }))
 	assert.OK(t, *f.record(first).ExitCode == 130)
-	assert.OK(t, f.record(second).State == queued)
 
-	// Any other command starts a runner for the rest of the queue.
+	// Another runner takes the rest of the queue.
 	must(t, os.WriteFile(marker, nil, 0o644))
-	assert.OK(t, f.ci("list").code == 0)
 	assert.OK(t, eventually(func() bool { return f.record(second).State == finished }))
 }
 

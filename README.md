@@ -17,7 +17,7 @@ It is a single executable that works with any language or framework, because eac
 
 ## Install
 
-`ci` runs on macOS and Linux and needs `git` and `ps`.
+`ci` runs on macOS and Linux and needs `git` 2.33 or later.
 
 With Go 1.25 or later:
 
@@ -139,7 +139,7 @@ ci wait
 | `ci [options]` | Queue a run and print its ID. |
 | `ci wait [ID]` | Wait until the run finishes, print the summary, and exit with the exit code of the run. |
 | `ci logs [ID] [--check NAME] [-f]` | Print the output of all checks, or of one. With `-f`, follow it until the checks finish. |
-| `ci list` | List the queued and running runs and the last 20 finished ones. |
+| `ci list` | List the queued and running runs and the 20 that finished last, in the order in which they were queued. |
 | `ci cancel ID` | Remove a run from the queue, or stop it if it is running. |
 
 Without `ID`, `ci wait` and `ci logs` use the run that was queued last in the current repository, even if that happened in another working tree of it.
@@ -199,10 +199,12 @@ The queue belongs to your user account, so another user of the machine has anoth
 There is nothing to install or start. If no runner is active, `ci` starts one in the background. It exits when the queue is empty.
 
 If the machine restarts or the runner is killed, the current run counts as interrupted, and the other runs stay in the queue. The next `ci` command, such as `ci list`, starts a runner that continues with them.
-The same applies if the runner receives `SIGTERM`, except that it first stops the running steps. If you queue a run meanwhile, `ci` starts another runner as soon as the first one has exited.
+If the runner receives `SIGTERM`, it stops the current run and exits, and another runner continues with the queue. To remove a run from the queue, use `ci cancel`.
 
-Processes that the steps leave in the background are stopped when the run ends. If the runner was killed, the next one stops the steps that are still running before it starts another run. In both cases, `ci` sends `SIGTERM`, and `SIGKILL` after 5 seconds.
-This does not reach a process that has moved to a process group of its own, such as a daemon.
+Each step runs in its own process group. Processes that the steps leave in the background are stopped when the run ends. If the runner was killed, the next one stops the steps that are still running before it starts another run. In both cases, `ci` sends `SIGTERM`, and `SIGKILL` after 5 seconds.
+This does not reach a process that has moved to another process group, such as a daemon.
+
+The first process of each group is a small shell named `ci-guard`. `ci` uses it to recognize the group. If something else has killed the guard, `ci` cannot be sure that the processes are those of the step, so it does not stop them. Runs then fail with a message that names the process group until you have stopped it.
 
 A run has the environment variables of the shell in which you queued it, except those that tell git which repository to use, such as `GIT_DIR`.
 Until the run finishes, `ci` keeps them in a file that only you can read.
@@ -219,13 +221,13 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 
 `ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.
 
-Each repository has one such working tree, which `ci` creates with `git worktree add`. It appears in `git worktree list`.
+Each repository has one such working tree, which `ci` creates with `git worktree add`. It appears in `git worktree list`. `ci` locks it with a random reason, by which it recognizes the working tree later.
 Before each run, `ci` checks out the commit there, without git hooks, and deletes untracked files.
-`ci` never changes files in your own working tree. If something that `ci` did not create is at the path of the managed one, such as a symlink, the run fails and `ci` leaves it alone.
+`ci` never changes files in your own working tree. If something else is at the path of the managed one, such as a symlink or a working tree that you created, the run fails and `ci` leaves it alone.
 
 #### Submodules
 
-If the commit has a `.gitmodules` file, `ci` runs `git submodule update --init --recursive` after the checkout, so that submodules are at the commits that the queued commit names. It also deletes changes and untracked files in them, and keeps ignored files.
+If the commit has a `.gitmodules` file, `ci` runs `git submodule update --init --recursive --force --checkout` after the checkout, so that submodules are at the commits that the queued commit names. This includes submodules with the setting `update = none`. `ci` also deletes changes and untracked files in them, and keeps ignored files.
 The first run clones each submodule into the managed working tree. If a submodule cannot be updated, for example because its commit is not pushed, the run fails and `ci wait` prints the reason.
 As always, git adds the URL of each submodule to the configuration of your repository. It does not change a URL that is already there. If the URL in `.gitmodules` changes later, run `git submodule sync`.
 
@@ -236,7 +238,7 @@ As always, git adds the URL of each submodule to the configuration of your repos
 
 #### Delete a managed working tree
 
-`ci` does not delete these working trees. To delete one, run `git worktree remove --force PATH` while no run of the repository is in the queue. The next run creates it again.
+`ci` does not delete these working trees. To delete one, run `git worktree remove --force --force PATH` while no run of the repository is in the queue. The next run creates it again.
 
 ## Sign off a commit
 

@@ -161,7 +161,7 @@ func (r *runner) startJob(a *activeCheck, events chan<- event) {
 		j.process = &process{step: s, started: time.Now(), err: a.logErr}
 	} else {
 		fmt.Fprint(a.log, a.header(a.next))
-		j.process = startStep(s, r.dir, a.log)
+		j.process = startStep(s, r.dir, a.log, r.store)
 	}
 	if j.err != nil {
 		// Report this before another check can start.
@@ -169,10 +169,10 @@ func (r *runner) startJob(a *activeCheck, events chan<- event) {
 		events <- event{a, true}
 		return
 	}
-	// The step has its own session, so its process ID is that of its group.
-	r.launched(processGroup{j.cmd.Process.Pid, j.started})
 	go func() {
 		j.result, _ = j.wait(j.signals, r.abort, func() { events <- event{a, false} })
+		// Background processes can stay until the run ends.
+		j.group.release()
 		events <- event{a, true}
 	}()
 }

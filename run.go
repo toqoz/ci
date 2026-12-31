@@ -101,8 +101,8 @@ type runner struct {
 	signals  <-chan os.Signal
 	// logs has the path of the log file of each check.
 	logs []string
-	// launched is called when a step has started, before changed.
-	launched func(processGroup)
+	// store stores a process group before a step starts in it.
+	store func(processGroup) error
 	// changed is called after a step or a check has started or finished.
 	changed func(active []*activeCheck)
 	// abort is closed when --fail-fast stops the run.
@@ -166,12 +166,13 @@ type process struct {
 	started time.Time
 	cmd     *exec.Cmd
 	exited  chan struct{}
+	group   processGroup
 	// err is the reason why the step could not start.
 	err error
 }
 
 // startStep starts a step. If that fails, wait returns the failure.
-func startStep(s step, dir string, output *os.File) *process {
+func startStep(s step, dir string, output *os.File, store func(processGroup) error) *process {
 	p := &process{step: s, started: time.Now(), exited: make(chan struct{})}
 	if p.cmd, p.err = newCommand(s, dir); p.err != nil {
 		return p
@@ -180,7 +181,14 @@ func startStep(s step, dir string, output *os.File) *process {
 	// it open. Using it for both keeps the writes in order.
 	p.cmd.Stdout = output
 	p.cmd.Stderr = output
+	if p.group, p.err = startGroup(store); p.err != nil {
+		return p
+	}
+	// A timeout can stop everything in the group. The runner has no terminal, so
+	// stdin stays empty, and it forwards the signals it receives.
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: p.group.ID}
 	if p.err = p.cmd.Start(); p.err != nil {
+		p.group.release()
 		return p
 	}
 	go func() {
@@ -209,10 +217,6 @@ func newCommand(s step, dir string) (*exec.Cmd, error) {
 	for key, value := range s.Env {
 		cmd.Env = append(cmd.Env, string(key+"="+value))
 	}
-	// Each step gets its own session so that a timeout can stop everything
-	// it started. The session has no terminal, so stdin stays empty, and the
-	// runner forwards the signals it receives.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd, nil
 }
 
@@ -239,13 +243,13 @@ func (p *process) wait(signals <-chan os.Signal, abort <-chan struct{}, onTimeou
 		return finish(failed, describeExit(p.cmd.ProcessState)), 0
 	case <-expired:
 		onTimeout()
-		sig := stopGroup(p.cmd.Process.Pid, syscall.SIGTERM, p.exited, signals)
+		sig := p.stop(syscall.SIGTERM, signals)
 		return finish(timedOut, "after "+p.step.Timeout.label), sig
 	case <-abort:
-		sig := stopGroup(p.cmd.Process.Pid, syscall.SIGTERM, p.exited, signals)
+		sig := p.stop(syscall.SIGTERM, signals)
 		return finish(interrupted, ""), sig
 	case sig := <-signals:
-		stopGroup(p.cmd.Process.Pid, sig.(syscall.Signal), p.exited, signals)
+		p.stop(sig.(syscall.Signal), signals)
 		return finish(interrupted, ""), sig.(syscall.Signal)
 	}
 }
@@ -264,26 +268,27 @@ func findProgram(name, searchPath, cwd string) (string, error) {
 	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 }
 
-// stopGroup sends sig to a process group and waits for all of it to exit.
-// It kills what is left after stopGrace, or as soon as the runner receives another
-// signal, which it returns.
-func stopGroup(pgid int, sig syscall.Signal, exited <-chan struct{}, signals <-chan os.Signal) syscall.Signal {
+// stop sends sig to the process group of the step and waits until only the guard
+// is left. It kills what is left after stopGrace, or as soon as the runner
+// receives another signal, which it returns.
+func (p *process) stop(sig syscall.Signal, signals <-chan os.Signal) syscall.Signal {
 	var second syscall.Signal
-	syscall.Kill(-pgid, sig)
+	p.group.signal(sig)
 	grace := time.After(stopGrace)
 	poll := time.NewTicker(20 * time.Millisecond)
 	defer poll.Stop()
 
-	leader := exited
-	// Kill fails once the group is empty. On macOS it also fails when only
-	// zombies are left.
-	for syscall.Kill(-pgid, 0) == nil {
+	leader := p.exited
+	for {
+		if state, err := p.group.inspect(); err == nil && (state == groupGone || state == groupIdle) {
+			break
+		}
 		select {
 		case <-leader:
 			leader = nil
 			if sig != syscall.SIGTERM {
 				// Shells start background jobs with SIGINT ignored.
-				syscall.Kill(-pgid, syscall.SIGTERM)
+				p.group.signal(syscall.SIGTERM)
 			}
 			continue
 		case <-poll.C:
@@ -292,10 +297,11 @@ func stopGroup(pgid int, sig syscall.Signal, exited <-chan struct{}, signals <-c
 			second = s.(syscall.Signal)
 		case <-grace:
 		}
-		syscall.Kill(-pgid, syscall.SIGKILL)
+		p.group.signal(syscall.SIGKILL)
+		p.cmd.Process.Kill() // In case the guard is gone.
 		break
 	}
-	<-exited
+	<-p.exited
 	return second
 }
 

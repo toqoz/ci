@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,6 +213,10 @@ func TestDoesNotTouchForeignWorktree(t *testing.T) {
 		"other repository": func(f *fixture) {
 			f.git("init", "-q", "-b", "main", f.tree())
 		},
+		"unregistered": func(f *fixture) {
+			f.git("worktree", "add", "-q", "--detach", f.tree())
+			must(f.t, os.RemoveAll(filepath.Join(f.repo, ".git", "worktrees")))
+		},
 		".git of the repository": func(f *fixture) {
 			must(f.t, os.Mkdir(f.tree(), 0o755))
 			must(f.t, os.WriteFile(filepath.Join(f.tree(), ".git"), []byte("gitdir: "+filepath.Join(f.repo, ".git")+"\n"), 0o644))
@@ -240,43 +247,122 @@ func TestDoesNotTouchForeignWorktree(t *testing.T) {
 	}
 }
 
-func TestProcessGroupIdentity(t *testing.T) {
-	now := time.Now()
-	boot := listedProcess{pid: 1, group: 1, started: now.Add(-time.Hour)}
-	g := processGroup{ID: 50, StartedAt: now.Add(-10 * time.Minute)}
-	leader := func(age time.Duration) listedProcess {
-		return listedProcess{pid: 50, group: 50, started: now.Add(-age)}
-	}
-	child := listedProcess{pid: 60, group: 50, started: now}
-	zombie := listedProcess{pid: 50, group: 50, zombie: true, started: g.StartedAt}
-	for name, c := range map[string]struct {
-		group     processGroup
-		processes []listedProcess
-		want      bool
-	}{
-		"first process":        {g, []listedProcess{boot, leader(10 * time.Minute)}, true},
-		"only a child":         {g, []listedProcess{boot, child}, true},
-		"zombie and child":     {g, []listedProcess{boot, zombie, child}, true},
-		"only a zombie":        {g, []listedProcess{boot, zombie}, false},
-		"other group":          {g, []listedProcess{boot, {pid: 60, group: 61, started: now}}, false},
-		"ID was used again":    {g, []listedProcess{boot, leader(time.Minute), child}, false},
-		"machine has rebooted": {processGroup{50, now.Add(-2 * time.Hour)}, []listedProcess{boot, child}, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			assert.OK(t, c.group.in(c.processes) == c.want)
-		})
-	}
-
-	// This also checks that ci understands ps on this system.
-	cmd := exec.Command("sleep", "60")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+// start starts a shell script in a group. The script has to write a line when
+// it is ready.
+func (g processGroup) start(t *testing.T, script string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: g.ID}
+	out, err := cmd.StdoutPipe()
+	must(t, err)
 	must(t, cmd.Start())
+	_, err = bufio.NewReader(out).ReadString('\n')
+	must(t, err)
 	go cmd.Wait()
-	pid := cmd.Process.Pid
-	must(t, stopLeftovers([]processGroup{{pid, now.Add(-time.Hour)}}))
+	t.Cleanup(func() { cmd.Process.Kill() })
+	return cmd
+}
+
+func (g processGroup) mustInspect(t *testing.T) groupState {
+	t.Helper()
+	state, err := g.inspect()
+	must(t, err)
+	return state
+}
+
+func newGroup(t *testing.T) processGroup {
+	t.Helper()
+	g, err := startGroup(func(processGroup) error { return nil })
+	must(t, err)
+	t.Cleanup(func() { g.signal(syscall.SIGKILL) })
+	return g
+}
+
+func alive(cmd *exec.Cmd) bool {
+	time.Sleep(200 * time.Millisecond) // Let a signal arrive.
+	return syscall.Kill(cmd.Process.Pid, 0) == nil
+}
+
+func TestProcessGroup(t *testing.T) {
+	g := newGroup(t)
+	assert.OK(t, g.mustInspect(t) == groupIdle)
+	first := g.start(t, "echo; exec sleep 60")
+	second := g.start(t, "trap '' TERM; echo; while :; do sleep 0.1; done")
+	assert.OK(t, g.mustInspect(t) == groupBusy)
+	g.release() // Does nothing while there are other processes.
+	g.signal(syscall.SIGTERM)
+	assert.OK(t, gone(first.Process.Pid))
+	assert.OK(t, g.mustInspect(t) == groupBusy)
+	must(t, stopLeftovers([]processGroup{g}))
+	assert.OK(t, gone(second.Process.Pid))
+	assert.OK(t, g.mustInspect(t) == groupGone)
+
+	idle := newGroup(t)
+	idle.release()
+	assert.OK(t, gone(idle.ID))
+}
+
+func TestProcessGroupThatIsNotStoredEnds(t *testing.T) {
+	var stored processGroup
+	_, err := startGroup(func(g processGroup) error {
+		stored = g
+		return errors.New("disk full")
+	})
+	assert.OK(t, err != nil && err.Error() == "disk full")
+	assert.OK(t, gone(stored.ID))
+}
+
+func TestDoesNotStopUnrelatedProcessGroup(t *testing.T) {
+	// The group has a recorded ID, but started later, even if only a little.
+	g := newGroup(t)
+	other := g.start(t, "echo; exec sleep 60")
+	reused := g
+	reused.Start = "earlier"
+	reused.Session = g.Session + 1 // An unrelated group is in another session.
+	assert.OK(t, reused.mustInspect(t) == groupGone)
+	must(t, stopLeftovers([]processGroup{reused}))
+	assert.OK(t, alive(other))
+
+	// Without the guard, it could be the recorded group. ci stops nothing, but
+	// does not claim that the group is gone either.
+	must(t, syscall.Kill(g.ID, syscall.SIGKILL))
+	assert.OK(t, gone(g.ID))
+	assert.OK(t, g.mustInspect(t) == groupUnknown)
+	g.signal(syscall.SIGKILL)
+	err := stopLeftovers([]processGroup{g})
+	assert.OK(t, err != nil && strings.Contains(err.Error(), fmt.Sprintf("process group %d may still have", g.ID)))
+	assert.OK(t, alive(other))
+}
+
+func TestRunFailsWhileProcessesMayBeLeft(t *testing.T) {
+	f := newFixture(t, strayConfig)
+	f.setenv("MODE", "foreground")
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	pid := f.pid()
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	guard, err := syscall.Getpgid(pid)
+	must(t, err)
+	must(t, syscall.Kill(guard, syscall.SIGKILL))
+	must(t, syscall.Kill(f.runnerPID(), syscall.SIGKILL))
+	f.setenv("MODE", "check")
+	second := f.enqueue("--no-signoff")
+	want := fmt.Sprintf("process group %d may still have processes of a step", guard)
+	waitLong := func(id string) outcome {
+		eventually(func() bool { return f.record(id).State == finished })
+		return f.ci("wait", id)
+	}
+	got := waitLong(first)
+	assert.OK(t, got.code == 137 && strings.Contains(got.stderr, want))
+	got = waitLong(second)
+	assert.OK(t, got.code == 1 && strings.Contains(got.stderr, "cannot start after run 1: "+want))
+	assert.OK(t, matches(`^  not run +Main `, got.stdout))
 	assert.OK(t, syscall.Kill(pid, 0) == nil)
-	must(t, stopLeftovers([]processGroup{{pid, now}}))
-	assert.OK(t, gone(pid))
+
+	// The queue works again once the process is gone.
+	must(t, syscall.Kill(pid, syscall.SIGKILL))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	assert.OK(t, f.record(first).Groups == nil)
 }
 
 func TestReportsEnvironmentThatCannotBeDeleted(t *testing.T) {
@@ -433,4 +519,108 @@ func TestStopsSubmoduleUpdate(t *testing.T) {
 			assert.OK(t, f.ci("logs", id).stdout == "")
 		})
 	}
+}
+
+func TestStopsStepStartedJustBeforeRunnerIsKilled(t *testing.T) {
+	// Storing the state of so many steps takes longer than the step needs to
+	// kill the runner.
+	var config strings.Builder
+	config.WriteString(`checks:
+  - name: First
+    steps:
+      - name: Kill
+        run: |
+          [ "$MODE" = check ] && { sleep 1; test ! -e stray; exit; }
+          kill -9 $PPID
+          echo $$ > "$PIDFILE"
+          while :; do touch stray; sleep 0.05; done
+      - {name: Exit, run: exit}
+  - name: Many
+    signoff: false
+    steps:
+`)
+	for i := range 5000 {
+		fmt.Fprintf(&config, "      - {name: %d %s, run: exit}\n", i, strings.Repeat("x", 200))
+	}
+	f := newFixture(t, config.String())
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	f.setenv("PIDFILE", pidFile)
+	first := f.enqueue("--no-signoff", "--check", "First", "--check", "Many")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
+	f.setenv("MODE", "check")
+	second := f.enqueue("--no-signoff", "--check", "First")
+	assert.OK(t, f.ci("wait", first).code == 137)
+	assert.OK(t, f.ci("wait", second).code == 0)
+}
+
+func TestSignalLeavesNoRunInQueue(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	f.enqueue()
+	f.waitReady()
+	f.enqueue()
+	must(t, syscall.Kill(f.runnerPID(), syscall.SIGTERM))
+	must(t, os.WriteFile(marker, nil, 0o644))
+	// No other command starts a runner.
+	for id, code := range map[string]int{"1": 143, "2": 0} {
+		assert.Require(t, eventually(func() bool { return f.record(id).State == finished }))
+		assert.OK(t, *f.record(id).ExitCode == code)
+	}
+}
+
+func TestDoesNotTouchWorktreeOfUserAtManagedPath(t *testing.T) {
+	for _, used := range []bool{false, true} {
+		f := newFixture(t, oneStep("Step", "run: 'true'"))
+		if used { // Then the user has replaced the one of ci.
+			assert.OK(t, f.run("--no-signoff").code == 0)
+			f.git("worktree", "remove", "--force", "--force", f.tree())
+		}
+		f.git("worktree", "add", "-q", "-b", "mine", f.tree())
+		must(t, os.WriteFile(filepath.Join(f.tree(), "untracked"), nil, 0o644))
+		got := f.run("--no-signoff")
+		assert.OK(t, got.code == 1)
+		assert.OK(t, strings.Contains(got.stderr, "is not a working tree that ci created"))
+		assert.OK(t, f.exists("untracked"))
+		assert.OK(t, f.git("-C", f.tree(), "branch", "--show-current") == "mine")
+	}
+}
+
+func TestSubmoduleWithUpdateNone(t *testing.T) {
+	f, _ := newSubmoduleFixture(t, "cat lib/file")
+	f.git("config", "-f", ".gitmodules", "submodule.lib.update", "none")
+	f.git("config", "submodule.lib.update", "none")
+	got := f.run("--no-signoff")
+	assert.OK(t, got.code == 0)
+	assert.OK(t, strings.Contains(got.stdout, "lib 1"))
+}
+
+func TestListShowsRunsThatFinishedLast(t *testing.T) {
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	f.enqueue()
+	assert.OK(t, f.ci("wait", "1").code == 0)
+	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
+	must(t, f.store.locked(func() error {
+		for range listedRuns + 5 {
+			r := *f.record("1")
+			if err := f.addLocked(&r); err != nil {
+				return err
+			}
+			if err := f.store.end(&r, 0); err != nil {
+				return err
+			}
+		}
+		return f.store.end(f.record("1"), 0) // This one has finished last.
+	}))
+	var ids []string
+	for line := range strings.Lines(f.ci("list").stdout) {
+		ids = append(ids, strings.Fields(line)[0])
+	}
+	assert.OK(t, len(ids) == 1+listedRuns)
+	assert.OK(t, ids[1] == "1" && ids[2] == "8" && ids[len(ids)-1] == "26")
 }

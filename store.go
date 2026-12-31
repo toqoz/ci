@@ -27,11 +27,6 @@ const (
 	cancelName = "cancel"
 )
 
-// wantedName is a file in the state directory. A command creates it when it
-// relies on the active runner. If the runner has received a signal before, it
-// starts another one when it exits.
-const wantedName = "runner-wanted"
-
 type runState string
 
 const (
@@ -321,7 +316,7 @@ func (s *store) prune() error {
 	}
 	highest := runs[len(runs)-1].ID // The next ID depends on it.
 	runs = slices.DeleteFunc(runs, func(r *runRecord) bool { return r.State != finished })
-	slices.SortStableFunc(runs, func(a, b *runRecord) int { return a.Finished.Compare(*b.Finished) })
+	sortByFinish(runs)
 	for _, r := range runs[:max(0, len(runs)-keepRuns)] {
 		if r.ID == highest || len(r.Groups) > 0 {
 			continue
@@ -331,6 +326,11 @@ func (s *store) prune() error {
 		}
 	}
 	return nil
+}
+
+// sortByFinish sorts finished runs. The one that finished first comes first.
+func sortByFinish(runs []*runRecord) {
+	slices.SortStableFunc(runs, func(a, b *runRecord) int { return a.Finished.Compare(*b.Finished) })
 }
 
 // remove deletes a run, unless a command has retained it.
@@ -355,8 +355,8 @@ func (s *store) canceled(id int) bool {
 // ensureRunner starts a runner if a run has not finished and no runner is
 // active. A runner that is about to exit needs the queue lock to do so. It
 // therefore either sees every run that was added before this call, or has
-// already released the runner lock. If a signal is stopping the runner, it
-// starts another one afterwards.
+// already released the runner lock. If a signal stops it, it starts another one
+// for the runs that are left.
 func (s *store) ensureRunner() error {
 	return s.locked(func() error {
 		runs, err := s.all()
@@ -367,28 +367,12 @@ func (s *store) ensureRunner() error {
 			return nil
 		}
 		lock, err := s.lockRunner()
-		if err != nil {
+		if err != nil || lock == nil {
 			return err
-		}
-		if lock == nil {
-			return os.WriteFile(s.wantedPath(), nil, 0o600)
 		}
 		lock.Close()
 		return s.startRunner()
 	})
-}
-
-func (s *store) wantedPath() string {
-	return filepath.Join(s.dir, wantedName)
-}
-
-// clearWanted forgets the commands that relied on the runner so far. Call it
-// with the queue lock.
-func (s *store) clearWanted() error {
-	if err := os.Remove(s.wantedPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // startRunner starts this program again as a runner that outlives the terminal.

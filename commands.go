@@ -215,27 +215,31 @@ func logs(s *store, id int, checkName string, follow bool) (int, error) {
 	return exitOK, nil
 }
 
-// list prints the runs that have not finished and the last ones that have.
+// list prints the runs that have not finished and those that finished last, in
+// the order in which they were queued.
 func list(s *store) (int, error) {
 	runs, err := s.all()
 	if err != nil {
 		return exitFailed, err
 	}
-	old := -listedRuns
+	var done []*runRecord
 	for _, r := range runs {
 		if r.State == finished {
-			old++
+			done = append(done, r)
 		}
+	}
+	sortByFinish(done)
+	hidden := map[int]bool{}
+	for _, r := range done[:max(0, len(done)-listedRuns)] {
+		hidden[r.ID] = true
 	}
 	home, _ := os.UserHomeDir()
 	out := &stdout{}
 	const format = "%-5v  %-11s  %-7s  %4s  %s\n"
 	fmt.Fprintf(out, format, "ID", "STATE", "COMMIT", "AGE", "REPOSITORY")
 	for _, r := range runs {
-		if r.State == finished {
-			if old--; old >= 0 {
-				continue
-			}
+		if hidden[r.ID] {
+			continue
 		}
 		repo := r.Repo
 		if rest, ok := strings.CutPrefix(repo, home+"/"); ok && home != "" {

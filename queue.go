@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -157,10 +156,8 @@ func runQueue(s *store) error {
 
 	var lock *os.File
 	err := s.locked(func() (err error) {
-		if lock, err = s.lockRunner(); err != nil || lock == nil {
-			return err
-		}
-		return s.clearWanted()
+		lock, err = s.lockRunner()
+		return err
 	})
 	if err != nil || lock == nil {
 		return err
@@ -171,9 +168,6 @@ func runQueue(s *store) error {
 	for {
 		select {
 		case <-quit:
-			if err := s.locked(s.clearWanted); err != nil {
-				return err
-			}
 			return s.handOver(lock)
 		default:
 		}
@@ -191,29 +185,20 @@ func runQueue(s *store) error {
 	}
 }
 
-// recover cleans up after a runner that was killed. No step of its run may be
-// left when the next run starts. There is no other runner meanwhile.
+// recover ends the run of a runner that was killed, and stops its steps. There
+// is no other runner meanwhile.
 func (s *store) recover() error {
 	runs, err := s.all()
 	if err != nil {
 		return err
 	}
 	for _, r := range runs {
-		if r.State != running && len(r.Groups) == 0 {
+		if r.State != running {
 			continue
 		}
-		// This can take a while, so do not hold the queue lock.
-		if err := stopLeftovers(r.Groups); err != nil {
-			return fmt.Errorf("cannot clean up after run %d: %w", r.ID, err)
-		}
-		r.Groups = nil
-		err := s.locked(func() error {
-			if r.State != running {
-				return s.save(r)
-			}
-			r.Problems = append(r.Problems, "the runner was killed or the machine stopped before the run finished")
-			return s.end(r, 128+int(syscall.SIGKILL))
-		})
+		r.Problems = append(r.Problems, "the runner was killed or the machine stopped before the run finished")
+		r.stopGroups()
+		err := s.locked(func() error { return s.end(r, 128+int(syscall.SIGKILL)) })
 		if err != nil {
 			return err
 		}
@@ -221,16 +206,49 @@ func (s *store) recover() error {
 	return nil
 }
 
-// handOver releases the runner lock after a signal. Runs that were in the queue
-// before the signal stay there until the next ci command. But if a command has
-// relied on this runner since, it starts another one.
+// stopGroups stops what the run has left. If that is not possible, the record
+// keeps the groups. This can take a while, so do not hold the queue lock.
+func (r *runRecord) stopGroups() {
+	if err := stopLeftovers(r.Groups); err != nil {
+		r.Groups = withoutGone(r.Groups)
+		r.Problems = append(r.Problems, err.Error())
+		return
+	}
+	r.Groups = nil
+}
+
+// checkLeftovers returns an error if processes of a finished run may be left.
+func (s *store) checkLeftovers() error {
+	runs, err := s.all()
+	if err != nil {
+		return err
+	}
+	for _, r := range runs {
+		if r.State != finished || len(r.Groups) == 0 {
+			continue
+		}
+		if err := stopLeftovers(r.Groups); err != nil {
+			return fmt.Errorf("cannot start after run %d: %w", r.ID, err)
+		}
+		r.Groups = nil
+		if err := s.save(r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handOver releases the runner lock after a signal. If there are runs in the
+// queue, it starts another runner. A run that is added later finds no runner.
 func (s *store) handOver(lock *os.File) error {
 	return s.locked(func() error {
-		lock.Close()
-		if _, err := os.Stat(s.wantedPath()); errors.Is(err, fs.ErrNotExist) {
-			return nil
-		} else if err != nil {
+		runs, err := s.all()
+		if err != nil {
 			return err
+		}
+		lock.Close()
+		if !slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State == queued }) {
+			return nil
 		}
 		return s.startRunner()
 	})
@@ -282,12 +300,7 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 			case <-done:
 				return
 			case sig := <-quit:
-				if !stopped {
-					stopped = true
-					if err := s.locked(s.clearWanted); err != nil {
-						complain("%v", err)
-					}
-				}
+				stopped = true
 				send(sig.(syscall.Signal))
 			case <-ticker.C:
 				if !canceled && s.canceled(r.ID) {
@@ -303,13 +316,7 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 		r.Problems = append(r.Problems, err.Error())
 		code = exitFailed
 	}
-	// The runner has to exit if this fails. The next one tries again.
-	leftoverErr := stopLeftovers(r.Groups)
-	if leftoverErr == nil {
-		r.Groups = nil
-	} else {
-		r.Problems = append(r.Problems, leftoverErr.Error())
-	}
+	r.stopGroups()
 	close(done)
 	<-watcher
 	err = s.locked(func() error {
@@ -320,7 +327,7 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 		}
 		return s.end(r, code)
 	})
-	return stopped, errors.Join(err, leftoverErr)
+	return stopped, err
 }
 
 // stopSignal is the signal that stops a run, as the cause of a canceled context.
@@ -348,15 +355,14 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		os.Setenv(name, value)
 	}
 
-	// Store each group at once, in case the runner is killed.
-	launched := func(g processGroup) {
-		r.Groups = slices.DeleteFunc(r.Groups, func(g processGroup) bool { return !g.exists() })
-		r.Groups = append(r.Groups, g)
-		if err := s.save(r); err != nil {
-			complain("cannot store the progress of run %d: %v", r.ID, err)
-		}
+	if err := s.checkLeftovers(); err != nil {
+		return 0, err
 	}
-	tree, err := s.checkout(ctx, r.GitDir, r.Commit, launched)
+	store := func(g processGroup) error {
+		r.Groups = append(withoutGone(r.Groups), g)
+		return s.save(r)
+	}
+	tree, err := s.checkout(ctx, r.GitDir, r.Commit, store)
 	if sig, ok := context.Cause(ctx).(stopSignal); ok {
 		return 128 + int(sig), nil
 	}
@@ -378,10 +384,9 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		run.logs = append(run.logs, filepath.Join(s.runDir(r.ID), c.Log))
 	}
 	var saveErr error
-	run.launched = launched
+	run.store = store
 	run.changed = func(active []*activeCheck) {
-		// Forget groups early, because their IDs can be used again.
-		r.Groups = slices.DeleteFunc(r.Groups, func(g processGroup) bool { return !g.exists() })
+		r.Groups = withoutGone(r.Groups)
 		for i := range r.Checks {
 			var current *activeCheck
 			if j := slices.IndexFunc(active, func(a *activeCheck) bool { return a.index == i }); j >= 0 {
