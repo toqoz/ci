@@ -431,3 +431,32 @@ func TestSignoffChecksBeforeGroupStarts(t *testing.T) {
 		})
 	}
 }
+
+func TestSignoffChecksAfterOutputAndPushCheck(t *testing.T) {
+	const want = "ci: no signoff: the working tree had uncommitted changes during the run\n"
+
+	t.Run("output", func(t *testing.T) {
+		f := newSignoffFixture(t, parallelConfig(2, "Big", big))
+		cmd, _, stderr := f.command(".", "--signoff")
+		stdout := f.stall(cmd)
+		// Let ci finish the check after the group.
+		time.Sleep(2 * time.Second)
+		f.write("new.txt", "")
+		_, err := io.Copy(io.Discard, stdout)
+		must(t, err)
+		cmd.Wait()
+		assert.OK(t, cmd.ProcessState.ExitCode() == 1)
+		assert.OK(t, stderr.String() == want)
+		assert.OK(t, f.request() == nil)
+	})
+
+	t.Run("push check", func(t *testing.T) {
+		f := newSignoffFixture(t, signoffSteps)
+		f.setenv("GH_HOOK", "touch new.txt")
+		got := f.ci("--signoff")
+		assert.OK(t, f.exists("new.txt"))
+		assert.OK(t, got.code == 1)
+		assert.OK(t, got.stderr == want)
+		assert.OK(t, f.request() == nil)
+	})
+}

@@ -662,6 +662,7 @@ case "$*" in
 	printf '%s\n' "$@" > "$GH_LOG"
 	;;
 */commits/*)
+	eval "$GH_HOOK"
 	for sha; do :; done # The path is the last argument.
 	sha=${sha##*/}
 	if ! git -C "$GH_ORIGIN" cat-file -e "$sha" 2>/dev/null; then

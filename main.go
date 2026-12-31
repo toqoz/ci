@@ -149,6 +149,11 @@ func run(args []string) int {
 	if refusal == nil {
 		refusal = checkPushed(conf.dir, g.start.head)
 	}
+	if refusal == nil {
+		// Printing and asking GitHub took time since the last check.
+		g.check()
+		refusal = g.err
+	}
 	if refusal != nil {
 		complain("no signoff: %v", refusal)
 		// An explicit request that was not met is an error. A default from the
