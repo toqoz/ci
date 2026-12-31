@@ -28,6 +28,7 @@
           meta = {
             description = "Local CI runner that signs off commits";
             homepage = "https://github.com/toqoz/ci";
+            license = pkgs.lib.licenses.bsd3;
             mainProgram = "ci";
             platforms = systems;
           };
