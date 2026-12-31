@@ -728,9 +728,11 @@ checks:
         run: eval "$STEP_B"
 `
 
-// fakeGH answers commit requests from the repository in GH_ORIGIN and records
-// the arguments of status requests. A request that matches GH_FAIL fails.
+// fakeGH stands in for a repository octo/repo, unless GH_REPO names another one
+// as it does for the real gh. It answers commit requests from GH_ORIGIN and
+// records the arguments of status requests. A request that matches GH_FAIL fails.
 const fakeGH = `#!/bin/sh
+repo=${GH_REPO:-octo/repo}
 case "$*" in
 *"$GH_FAIL"*)
 	echo "gh: Not Found (HTTP 404)" >&2
@@ -738,7 +740,7 @@ case "$*" in
 	;;
 */statuses/*)
 	eval "$GH_POST_HOOK"
-	printf '%s\n' "$@" >> "$GH_LOG"
+	printf '%s\n' "$@" | sed "s|{owner}/{repo}|$repo|" >> "$GH_LOG"
 	;;
 */commits/*)
 	eval "$GH_HOOK"
@@ -748,6 +750,9 @@ case "$*" in
 		echo "gh: No commit found for SHA: $sha (HTTP 422)" >&2
 		exit 1
 	fi
+	;;
+*full_name*)
+	echo "$repo"
 	;;
 esac
 `
@@ -815,7 +820,7 @@ func TestSignoffPostsStatusForHead(t *testing.T) {
 	assert.Require(t, len(args) > 0)
 	assert.OK(t, args[0] == "api")
 	assert.OK(t, slices.Contains(args, "POST"))
-	assert.OK(t, slices.Contains(args, "repos/{owner}/{repo}/statuses/"+f.git("rev-parse", "HEAD")))
+	assert.OK(t, slices.Contains(args, "repos/octo/repo/statuses/"+f.git("rev-parse", "HEAD")))
 	assert.OK(t, slices.Contains(args, "state=success"))
 	assert.OK(t, slices.Contains(args, "context=signoff/Main"))
 }
@@ -938,7 +943,7 @@ func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
 	}{
 		"request fails": {
 			setup: func(f *signoffFixture) { f.setenv("GH_FAIL", "/commits/") },
-			want:  "gh: Not Found (HTTP 404)",
+			want:  "cannot check whether the commit is pushed: gh: Not Found (HTTP 404)",
 		},
 		"gh is missing": {
 			setup: func(f *signoffFixture) {
@@ -948,13 +953,13 @@ func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
 				must(f.t, os.Symlink(git, filepath.Join(bin, "git")))
 				f.setenv("PATH", bin)
 			},
-			want: `exec: "gh": executable file not found in $PATH`,
+			want: `cannot find the GitHub repository: exec: "gh": executable file not found in $PATH`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSignoffFixture(t, signoffSteps)
 			c.setup(f)
-			want := `ci: no signoff for "Main": cannot check whether the commit is pushed: ` + c.want + "\n"
+			want := `ci: no signoff for "Main": ` + c.want + "\n"
 
 			got := f.run()
 			assert.OK(t, got.code == 0)
@@ -1040,7 +1045,7 @@ func TestSignoffIgnoresChangesInOwnWorktree(t *testing.T) {
 	got := f.ci("wait", id)
 	assert.OK(t, got.code == 0)
 	assert.OK(t, strings.HasSuffix(got.stdout, "Signed off "+commit[:12]+` as "signoff/Main"`+"\n"))
-	assert.OK(t, slices.Contains(f.request(), "repos/{owner}/{repo}/statuses/"+commit))
+	assert.OK(t, slices.Contains(f.request(), "repos/octo/repo/statuses/"+commit))
 }
 
 func TestFindsConfig(t *testing.T) {

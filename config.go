@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -261,11 +262,11 @@ func loadConfig(path string) (*config, error) {
 // loadCommittedConfig reads a config file from a commit. The path is relative
 // to the root of the repository.
 func loadCommittedConfig(gitDir, commit, path string) (*config, error) {
-	data, err := output(gitDir, "git", "cat-file", "blob", commit+":"+path)
+	data, err := rawOutput(context.Background(), gitDir, nil, "git", "cat-file", "blob", commit+":"+path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s from the commit: %w", path, err)
 	}
-	return parseConfig([]byte(data), path)
+	return parseConfig(data, path)
 }
 
 // parseConfig reads a config. The path is only for error messages.

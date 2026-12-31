@@ -215,8 +215,8 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 
 | Path | Content |
 | --- | --- |
-| `runs/<ID>/<check>.log` | The output of one check, written while it runs. Characters other than ASCII letters, digits, `.`, `_`, and `-` become `-` in the file name. |
-| `runs/<ID>/run.json` | The state and the result of the run: the exit code, and the status and duration of each check and step. It also has the name of each log file. |
+| `runs/<ID>/<check>.log` | The output of one check, written while it runs. `<check>` is the name of the check, shortened to 100 characters. Characters other than ASCII letters, digits, `.`, `_`, and `-` become `-`, and so does a `.` at the start. If another check of the run already has the file name, ignoring case, `-2`, `-3`, and so on follows. `run.json` has the file name of each check. |
+| `runs/<ID>/run.json` | The state and the result of the run: the exit code, and the status and duration of each check and step. |
 | `worktrees/<repository>-<hash>/` | The working tree in which `ci` runs the commits of one repository. |
 
 `ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.
@@ -224,6 +224,7 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 Each repository has one such working tree, which `ci` creates with `git worktree add`. It appears in `git worktree list`. `ci` locks it with a random reason, by which it recognizes the working tree later.
 Before each run, `ci` checks out the commit there, without git hooks, and deletes untracked files.
 `ci` never changes files in your own working tree. If something else is at the path of the managed one, such as a symlink or a working tree that you created, the run fails and `ci` leaves it alone.
+The managed working tree can contain another repository or working tree, for example because a step created it. If `ci` would have to delete or overwrite it, the run fails and names it, and so do later runs until you move it away. A repository in an ignored directory, such as a cache, can stay.
 
 #### Submodules
 
@@ -250,7 +251,7 @@ ci
 After all checks of a run have finished, the runner calls `gh api` once for each check that passed and sets a `success` status on the commit.
 The status is named `signoff/<check name>`, for example `signoff/ios`. A check with `signoff: false` gets no status.
 A check that fails does not keep the others from being signed off.
-`gh` handles authentication and chooses the repository. If you have several remotes, choose one with `gh repo set-default`.
+`gh` handles authentication and chooses the repository from the remotes. If you have several, choose one with `gh repo set-default`. `ci` ignores `GH_REPO`.
 
 You can sign off some of the checks with `--check`, for example `ci --check ios`.
 

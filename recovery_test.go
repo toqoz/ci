@@ -624,3 +624,134 @@ func TestListShowsRunsThatFinishedLast(t *testing.T) {
 	assert.OK(t, len(ids) == 1+listedRuns)
 	assert.OK(t, ids[1] == "1" && ids[2] == "8" && ids[len(ids)-1] == "26")
 }
+
+func TestKeepsRepositoriesInManagedWorktree(t *testing.T) {
+	const kept = "is a repository inside the managed working tree"
+	for name, c := range map[string]struct {
+		place func(f *fixture)
+		want  string // In the error, or empty if the run passes.
+	}{
+		"working tree": {func(f *fixture) {
+			f.git("worktree", "add", "-q", "-b", "mine", filepath.Join(f.tree(), "dir/other"))
+		}, kept},
+		"repository": {func(f *fixture) {
+			f.git("init", "-q", filepath.Join(f.tree(), "dir/other"))
+		}, kept},
+		"bare repository": {func(f *fixture) {
+			f.git("init", "-q", "--bare", filepath.Join(f.tree(), "dir/other"))
+		}, kept},
+		"working tree without its repository": {func(f *fixture) {
+			f.git("worktree", "add", "-q", "-b", "mine", filepath.Join(f.tree(), "dir/other"))
+			must(f.t, os.RemoveAll(filepath.Join(f.repo, ".git/worktrees/other")))
+		}, kept},
+		// Build tools keep repositories in their caches.
+		"ignored": {func(f *fixture) {
+			f.git("init", "-q", filepath.Join(f.tree(), "cache/dir/other"))
+		}, ""},
+		"ignored until now": {func(f *fixture) {
+			f.git("init", "-q", filepath.Join(f.tree(), "cache/dir/other"))
+			f.write(".gitignore", "")
+		}, kept},
+		"ignored, but in the way": {func(f *fixture) {
+			f.git("init", "-q", filepath.Join(f.tree(), "cache/dir/other"))
+			must(f.t, os.MkdirAll(filepath.Join(f.repo, "cache/dir/other"), 0o755))
+			f.write("cache/dir/other/untracked", "from the commit")
+			f.git("add", "-f", "cache")
+		}, kept},
+		"ignored in a broken working tree": {func(f *fixture) {
+			f.git("init", "-q", filepath.Join(f.tree(), "cache/dir/other"))
+			dir, err := output(f.tree(), "git", "rev-parse", "--absolute-git-dir")
+			must(f.t, err)
+			must(f.t, os.WriteFile(filepath.Join(dir, "index"), []byte("broken"), 0o644))
+		}, kept},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, oneStep("Step", "run: 'true'"))
+			f.write(".gitignore", "cache\n")
+			assert.Require(t, f.run("--no-signoff").code == 0)
+			c.place(f)
+			file := "dir/other/untracked"
+			if !f.exists("dir/other") {
+				file = "cache/" + file
+			}
+			f.touch(file)
+			for range 2 { // The first run must not prepare the ground for the next.
+				got := f.run("--no-signoff")
+				assert.OK(t, (got.code == 0) == (c.want == ""))
+				assert.OK(t, strings.Contains(got.stderr, c.want))
+				assert.OK(t, f.exists(file) && f.readTree(file) == "")
+			}
+		})
+	}
+}
+
+func TestKeepsRepositoriesInSubmodules(t *testing.T) {
+	f, lib := newSubmoduleFixture(t, "'true'")
+	f.setenv("GIT_ALLOW_PROTOCOL", "file")
+	assert.Require(t, f.run("--no-signoff").code == 0)
+	f.git("init", "-q", filepath.Join(f.tree(), "lib/nested/cache/other"))
+	f.touch("lib/nested/cache/other/untracked")
+	assert.OK(t, f.run("--no-signoff").code == 0)
+
+	// The next commit does not have the submodule anymore.
+	good := f.git("rev-parse", "HEAD")
+	f.git("rm", "-q", "lib")
+	got := f.run("--no-signoff")
+	assert.OK(t, got.code == 1 && strings.Contains(got.stderr, "lib/nested/cache/other is a repository inside"))
+	assert.OK(t, f.exists("lib/nested/cache/other/untracked"))
+
+	f.git("checkout", "-q", "--detach", good)
+	f.git("submodule", "--quiet", "update", "--init", "--recursive")
+	assert.OK(t, f.run("--no-signoff").code == 0)
+
+	// The next commit of the submodule does not ignore the repository.
+	must(t, os.MkdirAll(filepath.Join(f.tree(), "lib/cache/other/.git"), 0o755))
+	f.touch("lib/cache/other/untracked")
+	lib.write(".gitignore", "")
+	lib.commit()
+	f.git("-C", "lib", "pull", "-q", "origin", "main")
+	got = f.run("--no-signoff")
+	assert.OK(t, got.code == 1 && strings.Contains(got.stderr, "lib/cache/other is a repository inside"))
+	assert.OK(t, f.exists("lib/cache/other/untracked"))
+}
+
+func TestKeepsNeighborsOfBrokenWorktree(t *testing.T) {
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	assert.Require(t, f.run("--no-signoff").code == 0)
+	f.git("worktree", "add", "-q", "-b", "mine", f.tree()+".old")
+	must(t, os.WriteFile(f.tree()+".old/untracked", nil, 0o644))
+	dir, err := output(f.tree(), "git", "rev-parse", "--absolute-git-dir")
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(dir, "index"), []byte("broken"), 0o644))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	_, err = os.Stat(f.tree() + ".old/untracked")
+	assert.OK(t, err == nil)
+	entries, err := os.ReadDir(filepath.Dir(f.tree()))
+	must(t, err)
+	assert.OK(t, len(entries) == 3) // Both working trees and the owner file.
+}
+
+func TestSignoffIgnoresGHRepo(t *testing.T) {
+	f := newSignoffFixture(t, oneStep("Step", `run: test "$GH_REPO" = other/repo`))
+	f.setenv("GH_REPO", "other/repo")
+	got := f.run("--signoff")
+	assert.OK(t, got.code == 0)
+	assert.OK(t, slices.Contains(f.request(), "repos/octo/repo/statuses/"+f.git("rev-parse", "HEAD")))
+}
+
+func TestConfigKeepsFinalNewlines(t *testing.T) {
+	f := newFixture(t, `checks:
+  - name: Main
+    steps:
+      - name: Count
+        run:
+          - sh
+          - -c
+          - 'printf %s "$1" | wc -c | tr -d " "'
+          - x
+          - |+
+            a
+
+`)
+	assert.OK(t, strings.Contains(f.run("--no-signoff").stdout, "] Count\n3\n"))
+}

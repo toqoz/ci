@@ -462,8 +462,12 @@ func (s *store) signOff(ctx context.Context, r *runRecord, report report, tree s
 	if err == nil {
 		err = checkUnchanged(tree, r.Commit)
 	}
+	var repo string
 	if err == nil {
-		err = checkPushed(ctx, tree, r.Commit)
+		repo, err = githubRepository(ctx, tree)
+	}
+	if err == nil {
+		err = checkPushed(ctx, tree, repo, r.Commit)
 	}
 	if err == nil {
 		err = s.startSigningOff(ctx, r)
@@ -490,7 +494,7 @@ func (s *store) signOff(ctx context.Context, r *runRecord, report report, tree s
 		name := "signoff/" + string(c.check.Name.text)
 		description := fmt.Sprintf("%d/%d steps passed in %s",
 			len(c.steps), len(c.steps), formatDuration(c.elapsed))
-		if err := postSignoff(tree, r.Commit, name, description); err != nil {
+		if err := postSignoff(tree, repo, r.Commit, name, description); err != nil {
 			problem("signoff failed for %s: %v", names[i], err)
 			code = exitFailed
 			continue
