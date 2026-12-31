@@ -225,7 +225,7 @@ Before each run, `ci` checks out the commit there, without git hooks, and delete
 
 #### Submodules
 
-After each checkout, `ci` runs `git submodule update --init --recursive`, so that submodules are at the commits that the queued commit names. It also deletes changes and untracked files in them, and keeps ignored files.
+If the commit has a `.gitmodules` file, `ci` runs `git submodule update --init --recursive` after the checkout, so that submodules are at the commits that the queued commit names. It also deletes changes and untracked files in them, and keeps ignored files.
 The first run clones each submodule into the managed working tree. If a submodule cannot be updated, for example because its commit is not pushed, the run fails and `ci wait` prints the reason.
 As always, git adds the URL of each submodule to the configuration of your repository. It does not change a URL that is already there. If the URL in `.gitmodules` changes later, run `git submodule sync`.
 

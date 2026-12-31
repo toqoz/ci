@@ -118,6 +118,11 @@ func (s *store) checkout(ctx context.Context, gitDir, commit string, launched fu
 		}
 	}
 
+	if _, err := os.Lstat(filepath.Join(path, ".gitmodules")); errors.Is(err, fs.ErrNotExist) {
+		return path, nil // The commit declares no submodules.
+	} else if err != nil {
+		return "", err
+	}
 	// A failure here can come from the network, so it is no reason to delete the
 	// working tree with its caches.
 	if err := removeSubmoduleLocks(path); err != nil {
