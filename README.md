@@ -17,7 +17,7 @@ It is a single executable that works with any language or framework, because eac
 
 ## Install
 
-`ci` runs on macOS and Linux and needs `git`.
+`ci` runs on macOS and Linux and needs `git` and `ps`.
 
 With Go 1.25 or later:
 
@@ -142,12 +142,12 @@ ci wait
 | `ci list` | List the queued and running runs and the last 20 finished ones. |
 | `ci cancel ID` | Remove a run from the queue, or stop it if it is running. |
 
-Without `ID`, `ci wait` and `ci logs` use the run that was queued last in the current working tree. Another working tree of the same repository has its own last run.
+Without `ID`, `ci wait` and `ci logs` use the run that was queued last in the current repository, even if that happened in another working tree of it.
 To be sure that you wait for the run you queued, pass the ID: `id=$(ci) && ci wait "$id"`.
 
 Without `--config`, `ci` reads `ci.yaml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.yaml`.
 It reads the file from the commit and reports errors before it queues the run.
-If the config file is a symlink, its directory is that of the file it points to.
+If the config file is a symlink, its directory is that of the file it points to. A symlink that leads to another repository is an error.
 A failed step does not stop the other steps or checks unless you pass `--fail-fast`.
 
 | Option | Meaning |
@@ -190,6 +190,7 @@ These are the exit codes of a run. `ci wait` exits with them:
 
 Ctrl-C stops `ci wait` and `ci logs`, but not the run. To stop the run, use `ci cancel`.
 It sends `SIGTERM` to the running steps, kills those that do not exit within 5 seconds, and skips the rest. A canceled run does not sign off.
+Once `ci` has started to set commit statuses, it is too late: `ci cancel` exits with 1, and the run ends normally.
 
 ### How the queue works
 
@@ -198,7 +199,10 @@ The queue belongs to your user account, so another user of the machine has anoth
 There is nothing to install or start. If no runner is active, `ci` starts one in the background. It exits when the queue is empty.
 
 If the machine restarts or the runner is killed, the current run counts as interrupted, and the other runs stay in the queue. The next `ci` command, such as `ci list`, starts a runner that continues with them.
-Killing the runner with `SIGKILL` leaves the steps that it started running.
+The same applies if the runner receives `SIGTERM`, except that it first stops the running steps. If you queue a run meanwhile, `ci` starts another runner as soon as the first one has exited.
+
+Processes that the steps leave in the background are stopped when the run ends. If the runner was killed, the next one stops the steps that are still running before it starts another run. In both cases, `ci` sends `SIGTERM`, and `SIGKILL` after 5 seconds.
+This does not reach a process that has moved to a process group of its own, such as a daemon.
 
 A run has the environment variables of the shell in which you queued it, except those that tell git which repository to use, such as `GIT_DIR`.
 Until the run finishes, `ci` keeps them in a file that only you can read.
@@ -213,11 +217,11 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 | `runs/<ID>/run.json` | The state and the result of the run: the exit code, and the status and duration of each check and step. It also has the name of each log file. |
 | `worktrees/<repository>-<hash>/` | The working tree in which `ci` runs the commits of one repository. |
 
-`ci` keeps the last 50 finished runs and deletes older ones.
+`ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.
 
 Each repository has one such working tree, which `ci` creates with `git worktree add`. It appears in `git worktree list`.
 Before each run, `ci` checks out the commit there, without git hooks, and deletes untracked files. It keeps ignored files, so build caches survive from one run to the next.
-`ci` never changes files in your own working tree.
+`ci` never changes files in your own working tree. If something that `ci` did not create is at the path of the managed one, such as a symlink, the run fails and `ci` leaves it alone.
 `ci` does not delete these working trees. To delete one, run `git worktree remove --force PATH` while no run of the repository is in the queue. The next run creates it again.
 
 ## Sign off a commit
@@ -237,10 +241,10 @@ You can sign off some of the checks with `--check`, for example `ci --check ios`
 A check is not signed off if one of its steps failed. No check is signed off if any of these is true:
 
 - You used `--step`.
-- The run was canceled or interrupted. If you cancel it while it is setting the statuses, those that are already set remain.
+- The run was canceled or interrupted before `ci` started to set statuses.
 - After all checks have finished, the working tree of the run has uncommitted or untracked changes, or its `HEAD` is another commit. Ignored files do not count.
 - The GitHub repository does not have the commit. `ci` asks GitHub, in the same repository that receives the status.
-- `ci` cannot ask GitHub, for example because `gh` is not installed, the network is down, or you do not have access.
+- `ci` cannot ask GitHub, for example because `gh` is not installed, the network is down, or you do not have access. `ci` waits at most one minute for each request.
 
 `ci wait` prints the reason. Without `--signoff`, none of these makes the run fail unless a step failed or the run was interrupted.
 With `--signoff`, the run fails with 1 if a check that passed could not be signed off. `--signoff` does not override `signoff: false` in the config.

@@ -1,0 +1,292 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/toqoz/gopwt/v3/assert"
+)
+
+// strayConfig has a step that depends on MODE. It writes to the working tree
+// until it is killed, or fails if anything else writes there.
+var strayConfig = oneStep("Step", `run: |
+  write() { while :; do touch stray; sleep 0.05; done; }
+  case $MODE in
+  foreground) trap '' TERM; echo $PPID > runner; echo $$ > pid; touch ready; write ;;
+  background) write & echo $! > pid; echo $PPID > runner ;;
+  orphan) write & echo $! > pid; echo $PPID > runner; touch ready ;;
+  check) sleep 1; test ! -e stray ;;
+  esac`) + `      - {name: Hold, run: 'if [ "$MODE" = orphan ]; then sleep 60; fi'}
+`
+
+func TestStopsStepsOfKilledRunner(t *testing.T) {
+	// In the second case, the step that started the process has exited.
+	for _, mode := range []string{"foreground", "orphan"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, strayConfig)
+			f.setenv("MODE", mode)
+			first := f.enqueue("--no-signoff")
+			f.waitReady()
+			f.setenv("MODE", "check")
+			second := f.enqueue("--no-signoff")
+			pid := f.pid()
+			t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+			must(t, syscall.Kill(f.runnerPID(), syscall.SIGKILL))
+			assert.OK(t, f.ci("wait", first).code == 137)
+			assert.OK(t, syscall.Kill(pid, 0) == syscall.ESRCH)
+			assert.OK(t, f.ci("wait", second).code == 0)
+		})
+	}
+}
+
+func TestStopsBackgroundProcessesAfterRun(t *testing.T) {
+	f := newFixture(t, strayConfig)
+	f.setenv("MODE", "background")
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	pid := f.pid()
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+	assert.OK(t, syscall.Kill(pid, 0) == syscall.ESRCH)
+	f.setenv("MODE", "check")
+	assert.OK(t, f.run("--no-signoff").code == 0)
+}
+
+func TestQueueWhileRunnerStops(t *testing.T) {
+	f := newFixture(t, oneStep("Step", `run: |
+  [ -z "$SLOW" ] && exit
+  trap 'touch stopping; sleep 2; exit 1' TERM
+  echo $PPID > runner
+  touch ready
+  while :; do sleep 0.05; done`))
+	f.setenv("SLOW", "1")
+	first := f.enqueue()
+	f.waitReady()
+	must(t, syscall.Kill(f.runnerPID(), syscall.SIGTERM))
+	assert.OK(t, eventually(func() bool { return f.exists("stopping") }))
+	f.setenv("SLOW", "")
+	second := f.enqueue()
+	assert.OK(t, f.record(first).State == running)
+	// No other command starts a runner.
+	assert.OK(t, eventually(func() bool { return f.record(second).State == finished }))
+	assert.OK(t, *f.record(first).ExitCode == 143)
+}
+
+func TestCanceledRunIsNeverSignedOff(t *testing.T) {
+	f := newSignoffFixture(t, signoffChecks)
+	f.setenv("STEP_LINT", "true")
+	marker := filepath.Join(t.TempDir(), "go")
+	f.setenv("GH_POST_HOOK", waitFor+"touch ready; wait_for '"+marker+"'")
+	id := f.enqueue()
+	f.waitReady()
+	canceled := f.ci("cancel", id)
+	must(t, os.WriteFile(marker, nil, 0o644))
+	got := f.ci("wait", id)
+	r := f.record(id)
+	assert.OK(t, got.code != 143 || r.SignedOff == nil)
+	// It is too late to take the first status back, so ci refuses.
+	assert.OK(t, canceled == outcome{code: 1, stderr: "ci: run 1 has finished its checks and is being signed off\n"})
+	assert.OK(t, got.code == 0)
+	assert.OK(t, slices.Equal(r.SignedOff, []string{"signoff/web", "signoff/my server"}))
+}
+
+func TestConfigSymlinkToOtherRepository(t *testing.T) {
+	f := newFixture(t, oneStep("Own", "run: 'true'"))
+	other := f.neighbor(oneStep("Other", "run: 'true'"))
+	must(t, os.Mkdir(filepath.Join(f.repo, "sub"), 0o755))
+	f.write("sub/ci.yaml", oneStep("Sub", "run: 'true'"))
+	f.commit()
+
+	check := func(args ...string) {
+		t.Helper()
+		got := f.ci(args...)
+		assert.OK(t, got.code == 2)
+		assert.OK(t, got.stdout == "" && strings.Contains(got.stderr, "is a symlink to another repository"))
+		_, err := os.Stat(f.store.dir)
+		assert.OK(t, os.IsNotExist(err))
+	}
+	for name, target := range map[string]string{"ci.yaml": other.repo + "/ci.yaml", "sub": other.repo} {
+		must(t, os.RemoveAll(filepath.Join(f.repo, name)))
+		must(t, os.Symlink(target, filepath.Join(f.repo, name)))
+	}
+	check()
+	check("--config", "ci.yaml")
+	check("--config", "sub/ci.yaml")
+	check("--config", filepath.Join(f.repo, "sub/ci.yaml"))
+	f.commit()
+	check()
+}
+
+func TestWaitGetsResultDespitePruning(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	id := f.enqueue()
+	f.waitReady()
+	start := func() (*exec.Cmd, func() string) {
+		cmd, stdout, stderr := f.command(".", "wait", id)
+		must(t, cmd.Start())
+		return cmd, func() string { return stdout.String() + stderr.String() }
+	}
+	// These runs finish first, although they were queued later.
+	fill := func() {
+		must(t, f.store.locked(func() error {
+			for range keepRuns + 5 {
+				r := *f.record(id)
+				r.ID, r.State = 0, running
+				if err := f.addLocked(&r); err != nil {
+					return err
+				}
+				if err := f.store.end(&r, 0); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+	}
+	fill()
+	waiting, _ := start()
+	paused, output := start()
+	assert.OK(t, eventually(func() bool { return f.ci("list").code == 0 }))
+	must(t, paused.Process.Signal(syscall.SIGSTOP))
+	must(t, os.WriteFile(marker, nil, 0o644))
+	waiting.Wait()
+	assert.OK(t, waiting.ProcessState.ExitCode() == 0)
+
+	// The other one has not looked at the result yet.
+	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
+	fill()
+	must(t, paused.Process.Signal(syscall.SIGCONT))
+	paused.Wait()
+	assert.OK(t, paused.ProcessState.ExitCode() == 0)
+	assert.OK(t, strings.Contains(output(), "1/1 checks passed"))
+}
+
+// addLocked adds a run while the caller has the queue lock.
+func (f *fixture) addLocked(r *runRecord) error {
+	ids, err := f.store.ids()
+	if err != nil {
+		return err
+	}
+	r.ID = ids[len(ids)-1] + 1
+	if err := os.Mkdir(f.store.runDir(r.ID), 0o700); err != nil {
+		return err
+	}
+	return f.store.save(r)
+}
+
+func TestLastRunOfOtherWorktree(t *testing.T) {
+	f := newFixture(t, oneStep("Step", `run: exit "$CODE"`))
+	f.setenv("CODE", "0")
+	f.enqueue()
+	f.git("worktree", "add", "-q", "../linked")
+	f.setenv("CODE", "3")
+	got := f.ciIn("../linked", "--no-signoff")
+	assert.OK(t, got == outcome{stdout: "2\n"})
+	for _, dir := range []string{".", "../linked", ".git"} {
+		assert.OK(t, f.ciIn(dir, "wait").code == 1)
+		assert.OK(t, strings.Contains(f.ciIn(dir, "logs").stdout, "(exit 3)"))
+	}
+}
+
+func TestDoesNotTouchForeignWorktree(t *testing.T) {
+	for name, place := range map[string]func(f *fixture){
+		"symlink to the working tree": func(f *fixture) {
+			must(f.t, os.Symlink(f.repo, f.tree()))
+		},
+		"symlink to a linked working tree": func(f *fixture) {
+			f.git("worktree", "add", "-q", "--detach", "../linked")
+			must(f.t, os.Symlink(filepath.Join(f.repo, "../linked"), f.tree()))
+		},
+		"symlinked parent": func(f *fixture) {
+			parent := filepath.Dir(f.tree())
+			must(f.t, os.RemoveAll(parent))
+			must(f.t, os.Symlink(f.t.TempDir(), parent))
+			must(f.t, os.Symlink(f.repo, f.tree()))
+		},
+		"other repository": func(f *fixture) {
+			f.git("init", "-q", "-b", "main", f.tree())
+		},
+		".git of the repository": func(f *fixture) {
+			must(f.t, os.Mkdir(f.tree(), 0o755))
+			must(f.t, os.WriteFile(filepath.Join(f.tree(), ".git"), []byte("gitdir: "+filepath.Join(f.repo, ".git")+"\n"), 0o644))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, oneStep("Step", "run: 'true'"))
+			must(t, os.MkdirAll(filepath.Dir(f.tree()), 0o700))
+			// Another run keeps the queue busy until the files are there.
+			busy, marker := newBlockedFixture(t)
+			busy.useState(filepath.Dir(f.store.dir))
+			place(f)
+			busy.enqueue()
+			busy.waitReady()
+			id := f.enqueue()
+			f.write("untracked", "")
+			must(t, os.WriteFile(filepath.Join(f.tree(), "untracked"), nil, 0o644))
+			must(t, os.WriteFile(marker, nil, 0o644))
+			got := f.ci("wait", id)
+			assert.OK(t, got.code == 1)
+			assert.OK(t, strings.Contains(got.stderr, "is not a working tree that ci created"))
+			_, err := os.Stat(filepath.Join(f.tree(), "untracked"))
+			assert.OK(t, err == nil)
+			_, err = os.Stat(filepath.Join(f.repo, "untracked"))
+			assert.OK(t, err == nil)
+			assert.OK(t, f.git("branch", "--show-current") == "main")
+		})
+	}
+}
+
+func TestProcessGroupIdentity(t *testing.T) {
+	now := time.Now()
+	boot := listedProcess{pid: 1, group: 1, started: now.Add(-time.Hour)}
+	g := processGroup{ID: 50, StartedAt: now.Add(-10 * time.Minute)}
+	leader := func(age time.Duration) listedProcess {
+		return listedProcess{pid: 50, group: 50, started: now.Add(-age)}
+	}
+	child := listedProcess{pid: 60, group: 50, started: now}
+	zombie := listedProcess{pid: 50, group: 50, zombie: true, started: g.StartedAt}
+	for name, c := range map[string]struct {
+		group     processGroup
+		processes []listedProcess
+		want      bool
+	}{
+		"first process":        {g, []listedProcess{boot, leader(10 * time.Minute)}, true},
+		"only a child":         {g, []listedProcess{boot, child}, true},
+		"zombie and child":     {g, []listedProcess{boot, zombie, child}, true},
+		"only a zombie":        {g, []listedProcess{boot, zombie}, false},
+		"other group":          {g, []listedProcess{boot, {pid: 60, group: 61, started: now}}, false},
+		"ID was used again":    {g, []listedProcess{boot, leader(time.Minute), child}, false},
+		"machine has rebooted": {processGroup{50, now.Add(-2 * time.Hour)}, []listedProcess{boot, child}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.OK(t, c.group.in(c.processes) == c.want)
+		})
+	}
+
+	// This also checks that ci understands ps on this system.
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	must(t, cmd.Start())
+	go cmd.Wait()
+	pid := cmd.Process.Pid
+	must(t, stopLeftovers([]processGroup{{pid, now.Add(-time.Hour)}}))
+	assert.OK(t, syscall.Kill(pid, 0) == nil)
+	must(t, stopLeftovers([]processGroup{{pid, now}}))
+	assert.OK(t, gone(pid))
+}
+
+func TestReportsEnvironmentThatCannotBeDeleted(t *testing.T) {
+	s := &store{dir: t.TempDir()}
+	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
+	r := &runRecord{State: queued}
+	must(t, s.add(r, nil))
+	path := filepath.Join(s.runDir(r.ID), envName)
+	must(t, os.Remove(path))
+	must(t, os.MkdirAll(filepath.Join(path, "file"), 0o700))
+	must(t, s.end(r, 0))
+	assert.OK(t, len(r.Problems) == 1 && strings.Contains(r.Problems[0], envName))
+	assert.OK(t, r.State == finished)
+}

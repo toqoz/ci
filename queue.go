@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -30,9 +32,9 @@ func newRun(opts options) (*runRecord, error) {
 			return nil, err
 		}
 	}
-	path, err := resolveConfig(path)
+	path, links, err := followSymlinks(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("cannot load the config: %w", err)
 	}
 	dir := filepath.Dir(path)
 	r := &runRecord{
@@ -45,6 +47,14 @@ func newRun(opts options) (*runRecord, error) {
 	}
 	if r.Repo, err = output(dir, "git", "rev-parse", "--show-toplevel"); err != nil {
 		return nil, fmt.Errorf("cannot find the repository of %s: %w", path, err)
+	}
+	// A symlink must not lead to another repository. If it is not committed, ci
+	// would otherwise look for changes only in the other one.
+	for _, link := range links {
+		root, err := output(filepath.Dir(link), "git", "rev-parse", "--show-toplevel")
+		if err == nil && root != r.Repo {
+			return nil, fmt.Errorf("%s is a symlink to another repository, %s", link, r.Repo)
+		}
 	}
 	if r.GitDir, err = commonGitDir(dir); err != nil {
 		return nil, err
@@ -150,34 +160,80 @@ func runQueue(s *store) error {
 		if lock, err = s.lockRunner(); err != nil || lock == nil {
 			return err
 		}
-		// There is no other runner, so these runs lost theirs.
-		runs, err := s.all()
-		if err != nil {
-			return err
-		}
-		for _, r := range runs {
-			if r.State == running {
-				r.Problems = append(r.Problems, "the runner was killed or the machine stopped before the run finished")
-				if err := s.end(r, 128+int(syscall.SIGKILL)); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return s.clearWanted()
 	})
 	if err != nil || lock == nil {
 		return err
 	}
+	if err := s.recover(); err != nil {
+		return err
+	}
 	for {
+		select {
+		case <-quit:
+			if err := s.locked(s.clearWanted); err != nil {
+				return err
+			}
+			return s.handOver(lock)
+		default:
+		}
 		r, err := s.next(lock)
 		if err != nil || r == nil {
 			return err
 		}
 		stopped, err := s.execute(r, quit)
-		if err != nil || stopped {
-			return err // The next ci command starts another runner.
+		if err != nil {
+			return err
+		}
+		if stopped {
+			return s.handOver(lock)
 		}
 	}
+}
+
+// recover cleans up after a runner that was killed. No step of its run may be
+// left when the next run starts. There is no other runner meanwhile.
+func (s *store) recover() error {
+	runs, err := s.all()
+	if err != nil {
+		return err
+	}
+	for _, r := range runs {
+		if r.State != running && len(r.Groups) == 0 {
+			continue
+		}
+		// This can take a while, so do not hold the queue lock.
+		if err := stopLeftovers(r.Groups); err != nil {
+			return fmt.Errorf("cannot clean up after run %d: %w", r.ID, err)
+		}
+		r.Groups = nil
+		err := s.locked(func() error {
+			if r.State != running {
+				return s.save(r)
+			}
+			r.Problems = append(r.Problems, "the runner was killed or the machine stopped before the run finished")
+			return s.end(r, 128+int(syscall.SIGKILL))
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handOver releases the runner lock after a signal. Runs that were in the queue
+// before the signal stay there until the next ci command. But if a command has
+// relied on this runner since, it starts another one.
+func (s *store) handOver(lock *os.File) error {
+	return s.locked(func() error {
+		lock.Close()
+		if _, err := os.Stat(s.wantedPath()); errors.Is(err, fs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return s.startRunner()
+	})
 }
 
 // next marks the first queued run as running and returns it. If there is none,
@@ -206,7 +262,10 @@ func (s *store) next(lock *os.File) (first *runRecord, err error) {
 func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err error) {
 	// The run receives signals to the runner and requests to cancel it.
 	signals := make(chan os.Signal, 2)
-	send := func(sig os.Signal) {
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	send := func(sig syscall.Signal) {
+		stop(stopSignal(sig))
 		select {
 		case signals <- sig:
 		default:
@@ -223,8 +282,13 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 			case <-done:
 				return
 			case sig := <-quit:
-				stopped = true
-				send(sig)
+				if !stopped {
+					stopped = true
+					if err := s.locked(s.clearWanted); err != nil {
+						complain("%v", err)
+					}
+				}
+				send(sig.(syscall.Signal))
 			case <-ticker.C:
 				if !canceled && s.canceled(r.ID) {
 					canceled = true
@@ -234,10 +298,17 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 		}
 	}()
 
-	code, err := s.perform(r, signals)
+	code, err := s.perform(ctx, r, signals)
 	if err != nil {
 		r.Problems = append(r.Problems, err.Error())
 		code = exitFailed
+	}
+	// The runner has to exit if this fails. The next one tries again.
+	leftoverErr := stopLeftovers(r.Groups)
+	if leftoverErr == nil {
+		r.Groups = nil
+	} else {
+		r.Problems = append(r.Problems, leftoverErr.Error())
 	}
 	close(done)
 	<-watcher
@@ -249,12 +320,19 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 		}
 		return s.end(r, code)
 	})
-	return stopped, err
+	return stopped, errors.Join(err, leftoverErr)
+}
+
+// stopSignal is the signal that stops a run, as the cause of a canceled context.
+type stopSignal syscall.Signal
+
+func (s stopSignal) Error() string {
+	return "the run was canceled or interrupted"
 }
 
 // perform runs the checks of r and signs them off. It returns the exit code. An
 // error means that the checks could not start.
-func (s *store) perform(r *runRecord, signals <-chan os.Signal) (int, error) {
+func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Signal) (int, error) {
 	var env []string
 	data, err := os.ReadFile(filepath.Join(s.runDir(r.ID), envName))
 	if err == nil {
@@ -289,7 +367,10 @@ func (s *store) perform(r *runRecord, signals <-chan os.Signal) (int, error) {
 		run.logs = append(run.logs, filepath.Join(s.runDir(r.ID), c.Log))
 	}
 	var saveErr error
+	run.launched = func(g processGroup) { r.Groups = append(r.Groups, g) }
 	run.changed = func(active []*activeCheck) {
+		// Forget groups early, because their IDs can be used again.
+		r.Groups = slices.DeleteFunc(r.Groups, func(g processGroup) bool { return !g.exists() })
 		for i := range r.Checks {
 			var current *activeCheck
 			if j := slices.IndexFunc(active, func(a *activeCheck) bool { return a.index == i }); j >= 0 {
@@ -305,6 +386,12 @@ func (s *store) perform(r *runRecord, signals <-chan os.Signal) (int, error) {
 		complain("cannot store the progress of run %d: %v", r.ID, saveErr)
 	}
 
+	// Background processes of the steps could still change the working tree.
+	if err := stopLeftovers(r.Groups); err != nil {
+		return 0, err
+	}
+	r.Groups = nil
+
 	if run.signal == 0 {
 		run.signal = pending(signals)
 	}
@@ -316,7 +403,7 @@ func (s *store) perform(r *runRecord, signals <-chan os.Signal) (int, error) {
 		code = exitFailed
 	}
 	if r.Signoff == nil || *r.Signoff {
-		signoffCode := s.signOff(r, run.report, tree)
+		signoffCode := s.signOff(ctx, r, run.report, tree)
 		if signoffCode != exitOK {
 			code = signoffCode
 		}
@@ -326,7 +413,7 @@ func (s *store) perform(r *runRecord, signals <-chan os.Signal) (int, error) {
 
 // signOff sets a commit status for each check that passed, unless the check
 // turns signoff off. It returns the exit code for the signoff alone.
-func (s *store) signOff(r *runRecord, report report, tree string) int {
+func (s *store) signOff(ctx context.Context, r *runRecord, report report, tree string) int {
 	required := r.Signoff != nil && *r.Signoff
 	problem := func(format string, args ...any) {
 		r.Problems = append(r.Problems, fmt.Sprintf(format, args...))
@@ -360,7 +447,18 @@ func (s *store) signOff(r *runRecord, report report, tree string) int {
 		err = checkUnchanged(tree, r.Commit)
 	}
 	if err == nil {
-		err = checkPushed(tree, r.Commit)
+		err = checkPushed(ctx, tree, r.Commit)
+	}
+	if err == nil {
+		err = s.startSigningOff(ctx, r)
+	}
+	// If the run was stopped, that is the reason, even if it made gh fail.
+	if cause := context.Cause(ctx); cause != nil && !r.SigningOff {
+		err = cause
+	}
+	if sig, ok := err.(stopSignal); ok {
+		problem("no signoff for %s: %v", strings.Join(names, ", "), sig)
+		return 128 + int(sig)
 	}
 	if err != nil {
 		problem("no signoff for %s: %v", strings.Join(names, ", "), err)
@@ -373,19 +471,37 @@ func (s *store) signOff(r *runRecord, report report, tree string) int {
 	}
 	code := exitOK
 	for i, c := range ready {
-		if s.canceled(r.ID) {
-			problem("no signoff for %s: the run was canceled", strings.Join(names[i:], ", "))
-			break
-		}
-		context := "signoff/" + string(c.check.Name.text)
+		name := "signoff/" + string(c.check.Name.text)
 		description := fmt.Sprintf("%d/%d steps passed in %s",
 			len(c.steps), len(c.steps), formatDuration(c.elapsed))
-		if err := postSignoff(tree, r.Commit, context, description); err != nil {
+		if err := postSignoff(tree, r.Commit, name, description); err != nil {
 			problem("signoff failed for %s: %v", names[i], err)
 			code = exitFailed
 			continue
 		}
-		r.SignedOff = append(r.SignedOff, context)
+		r.SignedOff = append(r.SignedOff, name)
+		if err := s.save(r); err != nil {
+			complain("cannot store the signoff of run %d: %v", r.ID, err)
+		}
 	}
 	return code
+}
+
+// startSigningOff marks the point after which the run cannot be canceled. A run
+// is therefore either canceled or signed off, but never both.
+func (s *store) startSigningOff(ctx context.Context, r *runRecord) error {
+	return s.locked(func() error {
+		if s.canceled(r.ID) {
+			return stopSignal(syscall.SIGTERM)
+		}
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		r.SigningOff = true
+		if err := s.save(r); err != nil {
+			r.SigningOff = false
+			return err
+		}
+		return nil
+	})
 }

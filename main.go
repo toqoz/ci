@@ -21,7 +21,7 @@ const usage = `Usage:
   ci list                             list queued, running, and recent runs
   ci cancel ID                        remove a run from the queue or stop it
 
-Without ID, wait and logs use the last run that was queued in this working tree.
+Without ID, wait and logs use the last run that was queued in this repository.
 
 Options:
   --check NAME    run only this check (repeatable)

@@ -93,7 +93,7 @@ func TestParallelStepDoesNotWaitForBackgroundProcess(t *testing.T) {
 	f := newFixture(t, parallelConfig(2, "A", "sleep 60 & echo $! > pid; echo done", "B", "true"))
 	started := time.Now()
 	got := f.run()
-	syscall.Kill(f.pid(), syscall.SIGKILL)
+	assert.OK(t, gone(f.pid())) // The runner stopped it after the last step.
 	assert.OK(t, time.Since(started) < 10*time.Second)
 	assert.OK(t, got.code == 0)
 	assert.OK(t, strings.Contains(got.stdout, "\ndone\n<== passed"))

@@ -101,6 +101,8 @@ type runner struct {
 	signals  <-chan os.Signal
 	// logs has the path of the log file of each check.
 	logs []string
+	// launched is called when a step has started, before changed.
+	launched func(processGroup)
 	// changed is called after a step or a check has started or finished.
 	changed func(active []*activeCheck)
 	// abort is closed when --fail-fast stops the run.

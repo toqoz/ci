@@ -737,6 +737,7 @@ case "$*" in
 	exit 1
 	;;
 */statuses/*)
+	eval "$GH_POST_HOOK"
 	printf '%s\n' "$@" >> "$GH_LOG"
 	;;
 */commits/*)

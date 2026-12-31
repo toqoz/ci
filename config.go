@@ -203,26 +203,55 @@ func joinPath(dir, path string) string {
 	return dir + "/" + path
 }
 
-// resolveConfig returns the path of a config file without symlinks.
-func resolveConfig(path string) (string, error) {
+// followSymlinks returns path without symlinks, and the paths of the symlinks
+// that it followed.
+func followSymlinks(path string) (resolved string, links []string, err error) {
 	dir, err := os.Getwd()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	resolved, err := filepath.EvalSymlinks(joinPath(dir, path))
-	if err != nil {
-		return "", fmt.Errorf("cannot load %s: %w", path, err)
+	// How the shell got to the current directory does not matter.
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return "", nil, err
 	}
-	return resolved, nil
+	resolved = dir
+	if filepath.IsAbs(path) {
+		resolved = "/"
+	}
+	rest := strings.Split(path, "/")
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+		if name == "" || name == "." {
+			continue
+		}
+		next := filepath.Join(resolved, name) // Also right for "..".
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		if links = append(links, next); len(links) > 255 {
+			return "", nil, fmt.Errorf("%s: too many symlinks", path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if filepath.IsAbs(target) {
+			resolved = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	return resolved, links, nil
 }
 
 // loadConfig reads a config file from the working tree.
 func loadConfig(path string) (*config, error) {
-	resolved, err := resolveConfig(path)
-	if err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(resolved)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}

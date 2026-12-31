@@ -27,6 +27,11 @@ const (
 	cancelName = "cancel"
 )
 
+// wantedName is a file in the state directory. A command creates it when it
+// relies on the active runner. If the runner has received a signal before, it
+// starts another one when it exits.
+const wantedName = "runner-wanted"
+
 type runState string
 
 const (
@@ -61,10 +66,16 @@ type runRecord struct {
 	Seconds  float64 `json:"seconds"`
 	// Checks has every selected check and step from the start.
 	Checks []checkRecord `json:"checks"`
+	// SigningOff is true once the runner sets statuses. Then it is too late to
+	// cancel the run.
+	SigningOff bool `json:"signing_off,omitempty"`
 	// SignedOff has the names of the commit statuses that were set.
 	SignedOff []string `json:"signed_off,omitempty"`
 	// Problems has the messages about the run other than failed steps.
 	Problems []string `json:"problems,omitempty"`
+	// Groups has the process groups of steps that may still exist. The next run
+	// does not start before they are gone.
+	Groups []processGroup `json:"process_groups,omitempty"`
 }
 
 type checkRecord struct {
@@ -104,6 +115,8 @@ func (r *runRecord) finish(code int) {
 // store is the state directory, which all repositories of the user share.
 type store struct {
 	dir string
+	// retained has the locks from retain.
+	retained []*os.File
 }
 
 func openStore() (*store, error) {
@@ -140,19 +153,26 @@ func (s *store) flock(name string, wait bool) (*os.File, error) {
 	if !wait {
 		how |= syscall.LOCK_NB
 	}
-	for {
-		err = syscall.Flock(int(file.Fd()), how)
-		if err == nil {
-			return file, nil
-		}
-		if err == syscall.EINTR {
-			continue
-		}
+	if locked, err := lockFile(file, how); !locked {
 		file.Close()
-		if err == syscall.EWOULDBLOCK {
-			return nil, nil
+		return nil, err
+	}
+	return file, nil
+}
+
+// lockFile calls flock. It returns false without an error if another process has
+// the lock and how has LOCK_NB.
+func lockFile(file *os.File, how int) (bool, error) {
+	for {
+		switch err := syscall.Flock(int(file.Fd()), how); err {
+		case nil:
+			return true, nil
+		case syscall.EINTR:
+		case syscall.EWOULDBLOCK:
+			return false, nil
+		default:
+			return false, fmt.Errorf("cannot lock %s: %w", file.Name(), err)
 		}
-		return nil, fmt.Errorf("cannot lock %s: %w", file.Name(), err)
 	}
 }
 
@@ -245,7 +265,7 @@ func (s *store) add(r *runRecord, env []string) error {
 		}
 		r.ID = 1
 		if len(ids) > 0 {
-			r.ID = ids[len(ids)-1] + 1 // prune never removes the last one.
+			r.ID = ids[len(ids)-1] + 1 // prune never removes the highest one.
 		}
 		// The run appears in the queue only when it is complete.
 		dir, err := os.MkdirTemp(filepath.Join(s.dir, "runs"), "new-")
@@ -266,28 +286,64 @@ func (s *store) add(r *runRecord, env []string) error {
 // end stores the final state of a run and deletes old runs. Call it with the
 // queue lock.
 func (s *store) end(r *runRecord, code int) error {
+	for _, name := range []string{envName, cancelName} {
+		// The environment can contain secrets, so do not hide a failure.
+		if err := os.Remove(filepath.Join(s.runDir(r.ID), name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			r.Problems = append(r.Problems, fmt.Sprintf("cannot delete a file of the run: %v", err))
+		}
+	}
 	r.finish(code)
 	if err := s.save(r); err != nil {
 		return err
 	}
-	os.Remove(filepath.Join(s.runDir(r.ID), envName))
-	os.Remove(filepath.Join(s.runDir(r.ID), cancelName))
 	return s.prune()
 }
 
-func (s *store) prune() error {
-	runs, err := s.all()
+// retain keeps prune from deleting a run until this process exits. Call it with
+// the queue lock.
+func (s *store) retain(id int) error {
+	dir, err := os.Open(s.runDir(id))
 	if err != nil {
 		return err
 	}
+	// Without a reference, the garbage collector would close the file.
+	s.retained = append(s.retained, dir)
+	_, err = lockFile(dir, syscall.LOCK_SH)
+	return err
+}
+
+// prune deletes the runs that finished first, except those that a command still
+// reads. Another call deletes these later.
+func (s *store) prune() error {
+	runs, err := s.all()
+	if err != nil || len(runs) == 0 {
+		return err
+	}
+	highest := runs[len(runs)-1].ID // The next ID depends on it.
 	runs = slices.DeleteFunc(runs, func(r *runRecord) bool { return r.State != finished })
-	for len(runs) > keepRuns {
-		if err := os.RemoveAll(s.runDir(runs[0].ID)); err != nil {
+	slices.SortStableFunc(runs, func(a, b *runRecord) int { return a.Finished.Compare(*b.Finished) })
+	for _, r := range runs[:max(0, len(runs)-keepRuns)] {
+		if r.ID == highest || len(r.Groups) > 0 {
+			continue
+		}
+		if err := s.remove(r.ID); err != nil {
 			return err
 		}
-		runs = runs[1:]
 	}
 	return nil
+}
+
+// remove deletes a run, unless a command has retained it.
+func (s *store) remove(id int) error {
+	dir, err := os.Open(s.runDir(id))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if locked, err := lockFile(dir, syscall.LOCK_EX|syscall.LOCK_NB); !locked {
+		return err
+	}
+	return os.RemoveAll(s.runDir(id))
 }
 
 // canceled reports whether someone asked to stop the run.
@@ -299,7 +355,8 @@ func (s *store) canceled(id int) bool {
 // ensureRunner starts a runner if a run has not finished and no runner is
 // active. A runner that is about to exit needs the queue lock to do so. It
 // therefore either sees every run that was added before this call, or has
-// already released the runner lock.
+// already released the runner lock. If a signal is stopping the runner, it
+// starts another one afterwards.
 func (s *store) ensureRunner() error {
 	return s.locked(func() error {
 		runs, err := s.all()
@@ -310,12 +367,28 @@ func (s *store) ensureRunner() error {
 			return nil
 		}
 		lock, err := s.lockRunner()
-		if err != nil || lock == nil {
+		if err != nil {
 			return err
+		}
+		if lock == nil {
+			return os.WriteFile(s.wantedPath(), nil, 0o600)
 		}
 		lock.Close()
 		return s.startRunner()
 	})
+}
+
+func (s *store) wantedPath() string {
+	return filepath.Join(s.dir, wantedName)
+}
+
+// clearWanted forgets the commands that relied on the runner so far. Call it
+// with the queue lock.
+func (s *store) clearWanted() error {
+	if err := os.Remove(s.wantedPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // startRunner starts this program again as a runner that outlives the terminal.

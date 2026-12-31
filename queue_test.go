@@ -208,7 +208,7 @@ func TestReusesWorktree(t *testing.T) {
 	must(t, os.Mkdir(filepath.Join(f.repo, "cache"), 0o755))
 	f.write("cache/own", "")
 	f.commit()
-	must(t, os.MkdirAll(filepath.Join(f.tree(), "cache"), 0o755)) // Not a worktree yet, so ci replaces it.
+	must(t, os.MkdirAll(f.tree(), 0o755)) // An empty directory is no obstacle.
 	got := f.run("--no-signoff")
 	assert.OK(t, got.code == 1) // Nothing from the working tree of the user is there.
 
@@ -232,8 +232,6 @@ func TestReusesWorktree(t *testing.T) {
 	assert.OK(t, got.code == 0)
 	assert.OK(t, f.ciIn("../linked", "wait").code == 0)
 	assert.OK(t, strings.Count(f.git("worktree", "list"), "\n") == 2)
-	// Without an ID, a working tree sees only its own runs.
-	assert.OK(t, f.ciIn("../linked", "logs").stdout != "" && f.record("4").Repo != f.record("3").Repo)
 }
 
 func TestRepairsWorktree(t *testing.T) {
@@ -330,15 +328,15 @@ checks:
 
 func TestCancelDuringSignoff(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
-	marker := filepath.Join(t.TempDir(), "go")
-	f.setenv("GH_HOOK", waitFor+"touch ready; wait_for '"+marker+"'")
+	f.setenv("GH_HOOK", "touch ready; sleep 60") // ci stops this request.
 	id := f.enqueue("--signoff")
 	f.waitReady()
+	canceled := time.Now()
 	assert.OK(t, f.ci("cancel", id).code == 0)
-	must(t, os.WriteFile(marker, nil, 0o644))
 	got := f.ci("wait", id)
+	assert.OK(t, time.Since(canceled) < 30*time.Second)
 	assert.OK(t, got.code == 143)
-	assert.OK(t, got.stderr == `ci: no signoff for "Main": the run was canceled`+"\n")
+	assert.OK(t, got.stderr == `ci: no signoff for "Main": the run was canceled or interrupted`+"\n")
 	assert.OK(t, f.request() == nil)
 }
 

@@ -102,7 +102,9 @@ func (r *runner) run() {
 				r.startJob(a, events)
 			} else {
 				active = slices.Delete(active, i, i+1)
-				a.log.Close()
+				if a.log != nil {
+					a.log.Close()
+				}
 			}
 			r.changed(active)
 			continue
@@ -167,6 +169,8 @@ func (r *runner) startJob(a *activeCheck, events chan<- event) {
 		events <- event{a, true}
 		return
 	}
+	// The step has its own session, so its process ID is that of its group.
+	r.launched(processGroup{j.cmd.Process.Pid, j.started})
 	go func() {
 		j.result, _ = j.wait(j.signals, r.abort, func() { events <- event{a, false} })
 		events <- event{a, true}

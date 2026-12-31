@@ -33,25 +33,36 @@ func (s *stdout) Write(data []byte) (int, error) {
 }
 
 // find returns the run with the ID. If id is 0, it returns the run that was
-// queued last in the current working tree.
-func (s *store) find(id int) (*runRecord, error) {
+// queued last in any working tree of the current repository. The run is not
+// deleted as long as this process runs.
+func (s *store) find(id int) (r *runRecord, err error) {
+	err = s.locked(func() error {
+		if r, err = s.lookUp(id); err != nil {
+			return err
+		}
+		return s.retain(r.ID)
+	})
+	return r, err
+}
+
+func (s *store) lookUp(id int) (*runRecord, error) {
 	if id != 0 {
 		return s.load(id)
 	}
-	root, err := output(".", "git", "rev-parse", "--show-toplevel")
+	gitDir, err := commonGitDir(".")
 	if err != nil {
-		return nil, fmt.Errorf("cannot find the repository root: %w (pass the ID of a run outside a repository)", err)
+		return nil, fmt.Errorf("cannot find the repository: %w (pass the ID of a run outside a repository)", err)
 	}
 	runs, err := s.all()
 	if err != nil {
 		return nil, err
 	}
 	for i := len(runs) - 1; i >= 0; i-- {
-		if runs[i].Repo == root {
+		if runs[i].GitDir == gitDir {
 			return runs[i], nil
 		}
 	}
-	return nil, fmt.Errorf("no run was queued in %s", root)
+	return nil, fmt.Errorf("no run was queued in the repository %s", gitDir)
 }
 
 // follow calls f with the current state of a run until f returns true or an
@@ -188,7 +199,9 @@ func logs(s *store, id int, checkName string, follow bool) (int, error) {
 			}
 			return done || out.err != nil, nil
 		})
-		log.Close()
+		if log != nil {
+			log.Close()
+		}
 		if err != nil {
 			return exitFailed, err
 		}
@@ -274,6 +287,9 @@ func cancel(s *store, id int) (int, error) {
 		case finished:
 			return fmt.Errorf("run %d has already finished", id)
 		case running:
+			if r.SigningOff {
+				return fmt.Errorf("run %d has finished its checks and is being signed off", id)
+			}
 			message = fmt.Sprintf("Stopping run %d", id)
 			return os.WriteFile(filepath.Join(s.runDir(id), cancelName), nil, 0o600)
 		}
