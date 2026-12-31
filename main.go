@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
@@ -86,10 +87,26 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// writeFailed returns the exit code for an error from writing to stdout.
+func writeFailed(err error) int {
+	if errors.Is(err, syscall.EPIPE) {
+		return 128 + int(syscall.SIGPIPE)
+	}
+	complain("cannot write the output: %v", err)
+	return exitFailed
+}
+
 func run(args []string) int {
+	// Without this, a write to a closed pipe ends ci at once and leaves steps
+	// running. The write returns an error instead. Do not ignore the signal,
+	// because the steps would inherit that.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+
 	opts, err := parseOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Print(usage)
+		if _, err := fmt.Print(usage); err != nil {
+			return writeFailed(err)
+		}
 		return exitOK
 	}
 	if err != nil {
@@ -113,7 +130,9 @@ func run(args []string) int {
 		return exitUsage
 	}
 	if opts.list {
-		printSteps(groups)
+		if err := printSteps(groups); err != nil {
+			return writeFailed(err)
+		}
 		return exitOK
 	}
 
@@ -135,12 +154,8 @@ func run(args []string) int {
 	if report.signal != 0 {
 		return 128 + int(report.signal)
 	}
-	if errors.Is(report.writeErr, syscall.EPIPE) {
-		return 128 + int(syscall.SIGPIPE)
-	}
 	if report.writeErr != nil {
-		complain("cannot write the output: %v", report.writeErr)
-		return exitFailed
+		return writeFailed(report.writeErr)
 	}
 	if !report.passed() {
 		if signoff {
@@ -180,17 +195,21 @@ func run(args []string) int {
 		complain("signoff failed: %v", err)
 		return exitFailed
 	}
-	fmt.Printf("Signed off %.12s as %q\n", g.start.head, conf.Signoff.Context)
+	if _, err := fmt.Printf("Signed off %.12s as %q\n", g.start.head, conf.Signoff.Context); err != nil {
+		return writeFailed(err)
+	}
 	return exitOK
 }
 
-func printSteps(groups []group) {
+func printSteps(groups []group) error {
+	out := &stdout{}
 	for _, g := range groups {
 		for _, s := range g.Steps {
-			fmt.Printf("%s [%s]\n", s.Name, g.Name)
+			fmt.Fprintf(out, "%s [%s]\n", s.Name, g.Name)
 			for line := range strings.Lines(s.Run.String()) {
-				fmt.Printf("    %s\n", strings.TrimRight(line, "\n"))
+				fmt.Fprintf(out, "    %s\n", strings.TrimRight(line, "\n"))
 			}
 		}
 	}
+	return out.err
 }

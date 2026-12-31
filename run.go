@@ -134,13 +134,6 @@ func runGroups(groups []group, dir string, failFast bool, check func()) report {
 			signal.Notify(r.signals, sig)
 		}
 	}
-	// Without this, a write to a closed pipe ends ci and leaves the steps
-	// running. The write returns an error instead. Do not ignore the signal,
-	// because the steps would inherit that.
-	brokenPipe := make(chan os.Signal, 1)
-	signal.Notify(brokenPipe, syscall.SIGPIPE)
-	defer signal.Stop(brokenPipe)
-
 	for _, g := range groups {
 		for _, s := range g.Steps {
 			r.results = append(r.results, result{step: s, status: notRun})

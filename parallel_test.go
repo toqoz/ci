@@ -518,20 +518,49 @@ func TestStepsDoNotIgnoreSIGPIPE(t *testing.T) {
 	}
 }
 
-func TestFullStdoutStopsRun(t *testing.T) {
-	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
-	if err != nil {
-		t.Skip("this system has no /dev/full")
+// brokenStdout returns files that fail when ci writes to them, with the exit
+// code and the error that ci should report.
+func brokenStdout(t *testing.T) map[*os.File]outcome {
+	t.Helper()
+	r, closed, err := os.Pipe()
+	must(t, err)
+	r.Close()
+	readOnly, err := os.Open(os.DevNull)
+	must(t, err)
+	t.Cleanup(func() {
+		closed.Close()
+		readOnly.Close()
+	})
+	return map[*os.File]outcome{
+		closed:   {code: 128 + int(syscall.SIGPIPE)},
+		readOnly: {code: 1, stderr: "ci: cannot write the output: write /dev/stdout: bad file descriptor\n"},
 	}
-	defer full.Close()
-	for _, limit := range []int{1, 2} {
-		f := newFixture(t, parallelConfig(limit, "A", "sleep 1")+
-			"  - {name: Next, steps: [{name: Other, run: touch reached}]}\n")
-		cmd, _, stderr := f.command(".")
-		cmd.Stdout = full
-		cmd.Run()
-		assert.OK(t, cmd.ProcessState.ExitCode() == 1)
-		assert.OK(t, strings.Contains(stderr.String(), "ci: cannot write the output: "))
-		assert.OK(t, !f.exists("reached"))
+}
+
+func TestBrokenStdoutStopsRun(t *testing.T) {
+	for file, want := range brokenStdout(t) {
+		for _, limit := range []int{1, 2} {
+			f := newFixture(t, parallelConfig(limit, "A", "sleep 1")+
+				"  - {name: Next, steps: [{name: Other, run: touch reached}]}\n")
+			cmd, _, stderr := f.command(".")
+			cmd.Stdout = file
+			cmd.Run()
+			assert.OK(t, cmd.ProcessState.ExitCode() == want.code)
+			assert.OK(t, stderr.String() == want.stderr)
+			assert.OK(t, !f.exists("reached"))
+		}
+	}
+}
+
+func TestBrokenStdoutFailsListAndHelp(t *testing.T) {
+	f := newFixture(t, oneStep("A", "run: ls"))
+	for file, want := range brokenStdout(t) {
+		for _, arg := range []string{"--list", "--help"} {
+			cmd, _, stderr := f.command(".", arg)
+			cmd.Stdout = file
+			cmd.Run()
+			assert.OK(t, cmd.ProcessState.ExitCode() == want.code)
+			assert.OK(t, stderr.String() == want.stderr)
+		}
 	}
 }
