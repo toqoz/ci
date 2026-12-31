@@ -59,7 +59,7 @@ func newFixture(t *testing.T, config string) *fixture {
 // oneStep returns a config with a single step. The lines of body are the keys
 // of the step other than its name.
 func oneStep(name, body string) string {
-	return "groups:\n  - name: Main\n    steps:\n      - name: " + name +
+	return "checks:\n  - name: Main\n    steps:\n      - name: " + name +
 		"\n        " + strings.ReplaceAll(body, "\n", "\n        ") + "\n"
 }
 
@@ -153,7 +153,7 @@ func matches(pattern, text string) bool {
 
 func TestRunsStepsInOrder(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: One
@@ -161,18 +161,18 @@ groups:
       - name: Two
         run: ["echo", "$HOME and *"]
 `)
-	got := f.ci()
+	got := f.ci("--no-signoff")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, strings.HasPrefix(got.stdout, "==> [1/2] One\nfirst\n<== passed"))
 	assert.OK(t, strings.Contains(got.stdout, "\n==> [2/2] Two\n$HOME and *\n"))
 	assert.OK(t, got.stderr == "oops\n")
-	assert.OK(t, matches(`^  passed +One +\d+\.\d\ds$`, got.stdout))
-	assert.OK(t, matches(`^2/2 passed in \d+\.\d\ds$`, got.stdout))
+	assert.OK(t, matches(`^  passed +Main +\d+\.\d\ds\n  passed +One +\d+\.\d\ds\n  passed +Two +\d+\.\d\ds$`, got.stdout))
+	assert.OK(t, matches(`^1/1 checks passed in \d+\.\d\ds$`, got.stdout))
 }
 
 func TestContinuesAfterFailure(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: Bad
@@ -187,12 +187,12 @@ groups:
 	assert.OK(t, strings.Contains(got.stdout, "\nreached\n"))
 	assert.OK(t, matches(`^  failed +Bad .*  exit 7$`, got.stdout))
 	assert.OK(t, matches(`^  failed +Killed .*  signal: killed$`, got.stdout))
-	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Bad, Killed\n1/3 passed"))
+	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Main / Bad, Main / Killed\n0/1 checks passed"))
 }
 
 func TestFailFast(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: Bad
@@ -215,7 +215,7 @@ func TestScriptStopsAtFirstFailingLine(t *testing.T) {
 
 func TestStepThatCannotStartFails(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: No command
@@ -228,12 +228,12 @@ groups:
 `)
 	got := f.ci()
 	assert.OK(t, got.code == 1)
-	assert.OK(t, strings.Contains(got.stdout, "Failed: No command, No directory\n1/3 passed"))
+	assert.OK(t, strings.Contains(got.stdout, "Failed: Main / No command, Main / No directory\n0/1 checks passed"))
 }
 
 func TestCwdEnvAndStdin(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: With
@@ -253,7 +253,7 @@ groups:
 
 func TestFindsProgramInStepPath(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: Step PATH
@@ -281,7 +281,7 @@ groups:
 	assert.OK(t, strings.Contains(got.stdout, "] Step PATH\nstep a b\n"))
 	assert.OK(t, strings.Contains(got.stdout, "] Own PATH\nown\n"))
 	assert.OK(t, strings.Contains(got.stdout, "] Relative to cwd\nstep \n"))
-	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Not in step PATH\n3/4 passed"))
+	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Main / Not in step PATH\n0/1 checks passed"))
 }
 
 func TestStepPathsFollowSymlinks(t *testing.T) {
@@ -334,7 +334,7 @@ func TestFindsConfig(t *testing.T) {
 
 	got = f.ci("--config", "other.yaml", "--list")
 	assert.OK(t, got.code == 0)
-	assert.OK(t, got.stdout == "Other [Main]\n    true\n")
+	assert.OK(t, got.stdout == "Main\n  Other\n      true\n")
 
 	got = f.ci("--config", "missing.yaml")
 	assert.OK(t, got.code == 2)
@@ -348,13 +348,13 @@ func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
 		f.write("../"+name+"/ci.yaml", oneStep("Own", "run: 'true'"))
 		got := f.ciIn("../"+name, "--list")
 		assert.OK(t, got.code == 0)
-		assert.OK(t, got.stdout == "Own [Main]\n    true\n")
+		assert.OK(t, got.stdout == "Main\n  Own\n      true\n")
 	}
 }
 
 func TestTimeoutStopsProcessGroup(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: Slow
@@ -369,14 +369,14 @@ groups:
 	assert.OK(t, time.Since(started) < 4*time.Second)
 	assert.OK(t, got.code == 1)
 	assert.OK(t, matches(`^  timeout +Slow .*  after 1s$`, got.stdout))
-	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Slow\n"))
+	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Main / Slow\n"))
 	assert.OK(t, strings.Contains(got.stdout, "\nreached\n"))
 	assert.OK(t, gone(f.pid()))
 }
 
 func TestTimeoutKillsStepThatIgnoresSIGTERM(t *testing.T) {
 	f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: Stubborn
@@ -394,7 +394,7 @@ func TestSignalStopsRun(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			f := newFixture(t, `
-groups:
+checks:
   - name: Main
     steps:
       - name: Slow
@@ -432,31 +432,45 @@ groups:
 func TestSelect(t *testing.T) {
 	f := newFixture(t, `
 groups:
+  slow: {concurrency: 1}
+checks:
   - name: Style
+    signoff: false
     steps:
       - name: Lint
         run: 'true'
-  - name: Test
+  - name: Web
+    group: slow
     steps:
       - name: Unit
         run: 'true'
       - name: Unit slow
         run: ["true", "a b"]
+  - name: Server
+    steps:
+      - name: Unit
+        run: 'true'
 `)
 	const (
-		lint = "Lint [Style]\n    true\n"
-		unit = "Unit [Test]\n    true\n"
-		slow = "Unit slow [Test]\n    [\"true\" \"a b\"]\n"
+		style  = "Style\n  Lint\n      true\n"
+		web    = "Web (group: slow)\n"
+		unit   = "  Unit\n      true\n"
+		slow   = "  Unit slow\n      [\"true\" \"a b\"]\n"
+		server = "Server\n" + unit
 	)
 	for _, c := range []struct {
 		args []string
 		want string
 	}{
-		{nil, lint + unit + slow},
-		{[]string{"--step", "UNIT"}, unit},
-		{[]string{"--group", "test"}, unit + slow},
-		{[]string{"--step", "unit", "--group", "style"}, lint + unit},
-		{[]string{"--step", "unit slow", "--step", "lint"}, lint + slow},
+		{nil, style + web + unit + slow + server},
+		{[]string{"--step", "UNIT"}, web + unit + server},
+		{[]string{"--check", "web"}, web + unit + slow},
+		{[]string{"--check", "server", "--check", "STYLE"}, style + server},
+		{[]string{"--step", "unit", "--check", "server"}, server},
+		{[]string{"--step", "unit", "--step", "unit slow", "--check", "web"}, web + unit + slow},
+		{[]string{"--step", "unit", "--check", "web", "--check", "server"}, web + unit + server},
+		{[]string{"--step", "unit", "--check", "web", "--check", "style"}, web + unit},
+		{[]string{"--step", "unit slow", "--step", "lint"}, style + web + slow},
 	} {
 		t.Run(strings.Join(c.args, " "), func(t *testing.T) {
 			got := f.ci(append([]string{"--list"}, c.args...)...)
@@ -466,22 +480,26 @@ groups:
 	}
 	for _, args := range [][]string{
 		{"--step", "Uni"},
-		{"--group", "Unit"},
-		{"--group", ""},
+		{"--check", "Unit"},
+		{"--check", "slow"},
+		{"--check", ""},
 		{"--step", "Unit", "--step", "x"},
+		{"--check", "Style", "--step", "Unit"},
+		{"--check", "Server", "--step", "Unit", "--step", "Lint"},
+		{"--check", "x", "--step", "Unit"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			got := f.ci(args...)
 			assert.OK(t, got.code == 2)
 			assert.OK(t, got.stdout == "")
-			assert.OK(t, matches(`^ci: no (step|group) named `, got.stderr))
+			assert.OK(t, matches(`^ci: no (step|check) named `, got.stderr))
 		})
 	}
 }
 
 func TestInvalidCommandLine(t *testing.T) {
 	f := newFixture(t, oneStep("A", "run: 'true'"))
-	for _, args := range [][]string{{"--unknown"}, {"A"}, {"--step"}} {
+	for _, args := range [][]string{{"--unknown"}, {"--group", "A"}, {"A"}, {"--step"}} {
 		got := f.ci(args...)
 		assert.OK(t, got.code == 2)
 		assert.OK(t, got.stdout == "")
@@ -491,20 +509,21 @@ func TestInvalidCommandLine(t *testing.T) {
 
 func TestInvalidConfig(t *testing.T) {
 	const (
-		group = "groups:\n  - name: G\n"
-		valid = group + "    steps:\n      - name: A\n        run: ls\n"
-		key   = "        " // Indentation of another key in step A.
+		check   = "checks:\n  - name: G\n"
+		valid   = check + "    steps:\n      - name: A\n        run: ls\n"
+		grouped = valid + "    group: g\ngroups:\n  g: "
+		key     = "        " // Indentation of another key in step A.
 	)
 	for config, want := range map[string]string{
-		"":                              "at least one group is required",
-		"# Empty\n":                     "at least one group is required",
-		"groups: []\n":                  "at least one group is required",
-		"groups: [\n":                   "ci.yaml: yaml: line ",
-		"groups: 1\n":                   "line 1: cannot unmarshal",
-		"groups:\n":                     "line 1: a value is missing or null",
-		group:                           `group "G": at least one step is required`,
-		group + "    steps: []\n":       `group "G": at least one step is required`,
-		"groups:\n  - steps: []\n":      "group 1: name is required",
+		"":                              "at least one check is required",
+		"# Empty\n":                     "at least one check is required",
+		"checks: []\n":                  "at least one check is required",
+		"checks: [\n":                   "ci.yaml: yaml: line ",
+		"checks: 1\n":                   "line 1: cannot unmarshal",
+		"checks:\n":                     "line 1: a value is missing or null",
+		check:                           `check "G": at least one step is required`,
+		check + "    steps: []\n":       `check "G": at least one step is required`,
+		"checks:\n  - steps: []\n":      "check 1: name is required",
 		oneStep("A", "cwd: ."):          `step "A": run is required`,
 		oneStep("A", "run: []"):         `step "A": run is required`,
 		oneStep("A", "run: 1"):          "line 5: run must be a string or a list of strings",
@@ -513,14 +532,14 @@ func TestInvalidConfig(t *testing.T) {
 		oneStep("A", "run: [a, 1]"):     "line 5: run must be",
 		oneStep("A", "run: [a, [b]]"):   "line 5: run must be",
 		oneStep("1", "run: ls"):         `line 4: expected a string, not "1"`,
-		oneStep("' '", "run: ls"):       `group "Main": step 1: name is required`,
+		oneStep("' '", "run: ls"):       `check "Main": step 1: name is required`,
 		oneStep("A", "run: ls\ncwd:"):   "line 6: a value is missing or null",
 		oneStep("A", "run: ls\nrun: w"): "line 6: mapping key \"run\" already defined at line 5",
 
 		oneStep("A", "run: !!map [echo, hello]"):     "line 5: a list cannot have the tag !!map",
 		oneStep("A", "run: !!str [echo, hello]"):     "line 5: a list cannot have the tag !!str",
 		oneStep("A", "run: !custom [echo, hello]"):   "line 5: a list cannot have the tag !custom",
-		oneStep("A", "run: [echo, !!int hello]"):     "line 5: run must be",
+		oneStep("A", "run: [echo, !!int hello]"):     `line 5: "hello" does not fit the tag !!int`,
 		oneStep("A", "run: !!seq echo"):              "line 5: run must be",
 		oneStep("A", "run: ls\nenv: !!seq {A: b}"):   "line 6: a mapping cannot have the tag !!seq",
 		oneStep("A", "run: ls\n!!binary Y3dk: ."):    "line 6: a key must be a string",
@@ -529,16 +548,16 @@ func TestInvalidConfig(t *testing.T) {
 		oneStep("A", "!custom run: echo ok"):         "line 5: a key must be a string",
 		oneStep("A", "!!null run: echo ok"):          "line 5: a value is missing or null",
 		oneStep("A", "run: ls\nenv: {!!merge A: b}"): "line 6: a key must be a string",
-		"!!merge groups: []\n":                       "line 1: a key must be a string",
-		"groups: !!map [{name: G, steps: []}]\n":     "line 1: a list cannot have the tag !!map",
-		"groups: [!!seq {name: G, steps: []}]\n":     "line 1: a mapping cannot have the tag !!seq",
-		"!!seq {groups: []}\n":                       "line 1: a mapping cannot have the tag !!seq",
+		"!!merge checks: []\n":                       "line 1: a key must be a string",
+		"checks: !!map [{name: G, steps: []}]\n":     "line 1: a list cannot have the tag !!map",
+		"checks: [!!seq {name: G, steps: []}]\n":     "line 1: a mapping cannot have the tag !!seq",
+		"!!seq {checks: []}\n":                       "line 1: a mapping cannot have the tag !!seq",
 		valid + key + "timout: 3\n":                  "ci.yaml: line 6: field timout not found\n",
 		valid + key + "group: G\n":                   "line 6: field group not found\n",
 		valid + "    paralel: 2\n":                   "line 6: field paralel not found\n",
-		valid + "    groups: []\n":                   "line 6: field groups not found\n",
+		valid + "    checks: []\n":                   "line 6: field checks not found\n",
 		valid + "other: {}\n":                        "line 6: field other not found\n",
-		valid + "signoff:\n  on: true\n":             "line 7: field on not found\n",
+		valid + "signoff:\n  enabled: true\n":        "line 6: field signoff not found\n",
 
 		valid + key + "timeout: 0\n":                           "line 6: timeout must be",
 		valid + key + "timeout: -1s\n":                         "line 6: timeout must be",
@@ -553,21 +572,50 @@ func TestInvalidConfig(t *testing.T) {
 		valid + key + "env: {N: true}\n":                       `line 6: expected a string, not "true"`,
 		valid + key + "env: [N]\n":                             "line 6: cannot unmarshal",
 		valid + key + "cwd: [a]\n":                             "line 6: expected a string",
-		valid + "      - {name: a, run: ls}\n":                 `step "a": another step has the same name`,
-		valid + "  - {name: g, steps: [{name: B, run: ls}]}\n": `group "g": another group has the same name`,
-		valid + "  - {name: H, steps: [{name: a, run: ls}]}\n": `step "a": another step has the same name`,
+		valid + "      - {name: a, run: ls}\n":                 `step "a": another step of the check has the same name`,
+		valid + "  - {name: g, steps: [{name: B, run: ls}]}\n": `line 6: check "g": another check has the same name`,
 
-		valid + "    parallel: 0\n":     `group "G": parallel must be at least 1`,
-		valid + "    parallel: -2\n":    `group "G": parallel must be at least 1`,
-		valid + "    parallel: 2.5\n":   `line 6: expected an integer, not "2.5"`,
-		valid + "    parallel: \"2\"\n": `line 6: expected an integer, not "2"`,
-		valid + "    parallel: true\n":  `line 6: expected an integer, not "true"`,
-		valid + "    parallel:\n":       "line 6: a value is missing or null",
+		// The library does not see that an alias repeats a key.
+		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"groups:\n  g: {concurrency: 1}\n  *g : {concurrency: 2}\n": `line 7: mapping key "g" already defined at line 6`,
+		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"groups:\n  *g : {concurrency: 2}\n  g: {concurrency: 1}\n": `line 7: mapping key "g" already defined at line 6`,
+		oneStep("&n A", "run: ls\nenv:\n  *n : a\n  A: b"): `line 8: mapping key "A" already defined at line 7`,
+		oneStep("&n run", "run: ls\n*n : pwd"):             `line 6: mapping key "run" already defined at line 5`,
+		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"groups:\n  *g : {}\n": `line 3: group "g": concurrency is required`,
 
-		valid + "signoff:\n  enabled: 1\n":   `line 7: expected true or false, not "1"`,
-		valid + "signoff:\n  enabled: yes\n": `line 7: expected true or false, not "yes"`,
-		valid + "signoff:\n  context: ''\n":  "context must not be empty",
-		valid + "---\n" + valid:              "only one YAML document is allowed",
+		// The library reports these without a line.
+		valid + "    signoff: !!bool 1\n":       `ci.yaml: line 6: "1" does not fit the tag !!bool`,
+		grouped + "{concurrency: !!int 2.5}\n":  `ci.yaml: line 8: "2.5" does not fit the tag !!int`,
+		grouped + "!!int x\n":                   `ci.yaml: line 8: "x" does not fit the tag !!int`,
+		valid + key + "timeout: !!float soon\n": `ci.yaml: line 6: "soon" does not fit the tag !!float`,
+		grouped + "{concurrency: !!int 1e3}\n":  "ci.yaml: line 8: ",
+
+		valid + "    parallel: 2\n":                            "line 6: field parallel not found",
+		valid + "    signoff: 1\n":                             `line 6: expected true or false, not "1"`,
+		valid + "    signoff: yes\n":                           `line 6: expected true or false, not "yes"`,
+		valid + "    signoff:\n":                               "line 6: a value is missing or null",
+		valid + "    group: [a]\n":                             "line 6: expected a string",
+		valid + "    group: a\n":                               `line 6: check "G": group "a" is not defined`,
+		valid + "    group: ''\n":                              `line 6: check "G": group "" is not defined`,
+		grouped + "{}\n":                                       `line 8: group "g": concurrency is required`,
+		grouped + "{concurrency: 0}\n":                         `line 8: group "g": concurrency must be at least 1`,
+		grouped + "{concurrency: -2}\n":                        `line 8: group "g": concurrency must be at least 1`,
+		grouped + "{concurrency: 2.5}\n":                       `line 8: expected an integer, not "2.5"`,
+		grouped + "{concurrency: '2'}\n":                       `line 8: expected an integer, not "2"`,
+		grouped + "{concurrency:}\n":                           "a value is missing or null",
+		grouped + "{limit: 1}\n":                               "field limit not found",
+		grouped + "1\n":                                        "cannot unmarshal",
+		grouped + "{concurrency: 1}\n  h: {concurrency: 1}\n":  `line 9: group "h": no check uses this group`,
+		grouped + "{concurrency: 1}\n  g: {concurrency: 1}\n":  `mapping key "g" already defined at line 8`,
+		grouped + "{concurrency: 1}\n  '': {concurrency: 1}\n": "line 9: a group name must not be empty",
+		valid + "groups:\n  g: {concurrency: 1}\n":             `line 7: group "g": no check uses this group`,
+		valid + "groups: &a {g: {concurrency: 1}}\n":           `line 6: group "g": no check uses this group`,
+		"groups:\n  <<: {g: {concurrency: 1}}\n" + valid:       `line 2: group "g": no check uses this group`,
+		"groups:\n  - name: G\n    steps: []\n":                "line 2: cannot unmarshal",
+
+		valid + "---\n" + valid: "only one YAML document is allowed",
 	} {
 		t.Run(want, func(t *testing.T) {
 			got := newFixture(t, config).ci()
@@ -589,26 +637,27 @@ func TestDuplicateNamesMatchLikeFilters(t *testing.T) {
 	f.write("ci.yaml", oneStep(a, "run: ls")+"      - {name: "+b+", run: ls}\n")
 	got = f.ci("--list")
 	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, `step "ς": another step has the same name`))
+	assert.OK(t, strings.Contains(got.stderr, `step "ς": another step of the check has the same name`))
 
-	f.write("ci.yaml", "groups:\n"+
+	f.write("ci.yaml", "checks:\n"+
 		"  - {name: "+a+", steps: [{name: A, run: ls}]}\n"+
 		"  - {name: "+b+", steps: [{name: B, run: ls}]}\n")
 	got = f.ci("--list")
 	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, `group "ς": another group has the same name`))
+	assert.OK(t, strings.Contains(got.stderr, `check "ς": another check has the same name`))
 }
 
 func TestDecodesConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ci.yaml")
 	must(t, os.WriteFile(path, []byte(`
-groups:
+checks:
   - name: lint
     steps:
       - name: fmt
         run: go vet ./...
   - name: test
-    parallel: 2
+    group: &heavy heavy
+    signoff: false
     steps:
       - name: unit
         run: |
@@ -624,18 +673,17 @@ groups:
         env:
           <<: *env
           NUMBER: "1"
-signoff:
-  enabled: true
-  context: local
+groups:
+  *heavy : {concurrency: 2}
 `), 0o644))
 	c, err := loadConfig(path)
 	must(t, err)
-	assert.Require(t, len(c.Groups) == 2)
-	lint, test := c.Groups[0], c.Groups[1]
-	assert.OK(t, lint.Name == "lint" && lint.limit() == 1 && len(lint.Steps) == 1)
+	assert.Require(t, len(c.Checks) == 2)
+	lint, test := c.Checks[0], c.Checks[1]
+	assert.OK(t, lint.Name.text == "lint" && lint.Group.text == "" && lint.signsOff() && len(lint.Steps) == 1)
 	assert.OK(t, lint.Steps[0].Run.script == "go vet ./...")
 	assert.OK(t, lint.Steps[0].Timeout.limit == 0)
-	assert.Require(t, test.Name == "test" && test.limit() == 2 && len(test.Steps) == 2)
+	assert.Require(t, test.Name.text == "test" && test.Group.text == "heavy" && !test.signsOff() && len(test.Steps) == 2)
 	unit, other := test.Steps[0], test.Steps[1]
 	assert.OK(t, unit.Run.script == "one\ntwo\n")
 	assert.OK(t, unit.Timeout.limit == 1500*time.Millisecond)
@@ -643,11 +691,11 @@ signoff:
 	assert.OK(t, other.Cwd == "sub")
 	assert.OK(t, other.Timeout.limit == 20*time.Minute)
 	assert.OK(t, maps.Equal(other.Env, map[text]text{"FOO": "bar", "NUMBER": "1"}))
-	assert.OK(t, c.Signoff == signoffConfig{Enabled: true, Context: "local"})
+	assert.OK(t, len(c.Groups) == 1 && *c.Groups["heavy"].Concurrency == 2)
 }
 
 const signoffSteps = `
-groups:
+checks:
   - name: Main
     steps:
       - name: A
@@ -665,7 +713,7 @@ case "$*" in
 	exit 1
 	;;
 */statuses/*)
-	printf '%s\n' "$@" > "$GH_LOG"
+	printf '%s\n' "$@" >> "$GH_LOG"
 	;;
 */commits/*)
 	eval "$GH_HOOK"
@@ -709,7 +757,18 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	return f
 }
 
-// request returns the arguments of the status request, or nil.
+// contexts returns the contexts of the status requests in order.
+func (f *signoffFixture) contexts() []string {
+	var contexts []string
+	for _, arg := range f.request() {
+		if context, ok := strings.CutPrefix(arg, "context="); ok {
+			contexts = append(contexts, context)
+		}
+	}
+	return contexts
+}
+
+// request returns the arguments of the status requests, or nil.
 func (f *signoffFixture) request() []string {
 	data, err := os.ReadFile(f.log)
 	if err != nil {
@@ -728,7 +787,7 @@ func TestSignoffPostsStatusForHead(t *testing.T) {
 	assert.OK(t, slices.Contains(args, "POST"))
 	assert.OK(t, slices.Contains(args, "repos/{owner}/{repo}/statuses/"+f.git("rev-parse", "HEAD")))
 	assert.OK(t, slices.Contains(args, "state=success"))
-	assert.OK(t, slices.Contains(args, "context=signoff"))
+	assert.OK(t, slices.Contains(args, "context=signoff/Main"))
 }
 
 func TestSignoffAllowsNewBranchAtSameCommit(t *testing.T) {
@@ -739,22 +798,96 @@ func TestSignoffAllowsNewBranchAtSameCommit(t *testing.T) {
 	assert.OK(t, f.request() != nil)
 }
 
-func TestSignoffIsOffByDefault(t *testing.T) {
+func TestSignoffIsOnByDefault(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
-	got := f.ci()
-	assert.OK(t, got.code == 0)
-	assert.OK(t, f.request() == nil)
-}
-
-func TestSignoffFromConfig(t *testing.T) {
-	f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n  context: ci/local\n")
 	got := f.ci("--no-signoff")
 	assert.OK(t, got.code == 0)
+	assert.OK(t, got.stderr == "")
 	assert.OK(t, f.request() == nil)
 
 	got = f.ci()
 	assert.OK(t, got.code == 0)
-	assert.OK(t, slices.Contains(f.request(), "context=ci/local"))
+	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/Main"}))
+}
+
+// signoffChecks has two checks that sign off and one that does not.
+const signoffChecks = `
+checks:
+  - {name: web, steps: [{name: test, run: eval "$STEP_A"}]}
+  - {name: lint, signoff: false, steps: [{name: test, run: eval "$STEP_LINT"}]}
+  - {name: my server, steps: [{name: build, run: 'true'}, {name: test, run: eval "$STEP_B"}]}
+`
+
+func TestSignoffPerCheck(t *testing.T) {
+	const notPassed = `ci: no signoff for "web": not every step passed` + "\n"
+	for name, c := range map[string]struct {
+		env      string // Name of a step script that fails.
+		args     []string
+		code     int
+		contexts []string
+		stderr   string
+	}{
+		"all pass":            {contexts: []string{"signoff/web", "signoff/my server"}},
+		"required":            {args: []string{"--signoff"}, contexts: []string{"signoff/web", "signoff/my server"}},
+		"one fails":           {env: "STEP_A", code: 1, contexts: []string{"signoff/my server"}, stderr: notPassed},
+		"required, one fails": {env: "STEP_A", args: []string{"--signoff"}, code: 1, contexts: []string{"signoff/my server"}, stderr: notPassed},
+		"other check fails":   {env: "STEP_LINT", code: 1, contexts: []string{"signoff/web", "signoff/my server"}},
+		"selected check":      {args: []string{"--check", "WEB", "--signoff"}, contexts: []string{"signoff/web"}},
+		"selected checks":     {args: []string{"--check", "lint", "--check", "my server"}, contexts: []string{"signoff/my server"}},
+		"not eligible":        {args: []string{"--check", "lint"}},
+		"required but not eligible": {
+			args:   []string{"--check", "lint", "--signoff"},
+			stderr: "ci: nothing to sign off: signoff is false for every selected check\n",
+		},
+		"off": {args: []string{"--no-signoff"}},
+		"step": {
+			args:   []string{"--step", "build"},
+			stderr: `ci: no signoff for "my server": --step selects only some of the steps` + "\n",
+		},
+		"every step": {
+			args:   []string{"--step", "build", "--step", "test"},
+			stderr: `ci: no signoff for "web", "my server": --step selects only some of the steps` + "\n",
+		},
+		"check and step": {
+			args:   []string{"--check", "web", "--step", "test", "--signoff"},
+			code:   1,
+			stderr: `ci: no signoff for "web": --step selects only some of the steps` + "\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, signoffChecks)
+			f.setenv("STEP_LINT", "true")
+			if c.env != "" {
+				f.setenv(c.env, "false")
+			}
+			got := f.ci(c.args...)
+			assert.OK(t, got.code == c.code)
+			assert.OK(t, got.stderr == c.stderr)
+			assert.OK(t, slices.Equal(f.contexts(), c.contexts))
+		})
+	}
+}
+
+func TestSignoffContinuesAfterFailedRequest(t *testing.T) {
+	f := newSignoffFixture(t, signoffChecks)
+	f.setenv("GH_FAIL", "context=signoff/web")
+	f.setenv("STEP_LINT", "true")
+	got := f.ci()
+	assert.OK(t, got.code == 1)
+	assert.OK(t, got.stderr == `ci: signoff failed for "web": gh: Not Found (HTTP 404)`+"\n")
+	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/my server"}))
+}
+
+func TestSignoffPostsAfterAllChecks(t *testing.T) {
+	// A signoff right after the first check would exist before the second ends.
+	f := newSignoffFixture(t, `
+checks:
+  - {name: fast, steps: [{name: a, run: 'true'}]}
+  - {name: slow, steps: [{name: b, run: 'sleep 1; test ! -e "$GH_LOG"'}]}
+`)
+	got := f.ci("--signoff")
+	assert.OK(t, got.code == 0)
+	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/fast", "signoff/slow"}))
 }
 
 func TestSignoffRefused(t *testing.T) {
@@ -776,7 +909,7 @@ func TestSignoffRefused(t *testing.T) {
 		want  string
 	}{
 		"failed step":     {setup: []func(*signoffFixture){stepB("false")}, want: "not every step passed"},
-		"partial run":     {args: []string{"--step", "A"}, want: "only some of the steps were selected"},
+		"partial run":     {args: []string{"--step", "A"}, want: "--step selects only some of the steps"},
 		"untracked file":  {setup: []func(*signoffFixture){untracked}, want: "had uncommitted changes when the run started"},
 		"cleaned by step": {setup: []func(*signoffFixture){untracked, stepB("rm new.txt")}, want: "had uncommitted changes when the run started"},
 		"dirtied by step": {setup: []func(*signoffFixture){stepB("touch new.txt")}, want: "the working tree had uncommitted changes during the run"},
@@ -851,42 +984,51 @@ func TestSignoffRefused(t *testing.T) {
 			}
 			got := f.ci(append(c.args, "--signoff")...)
 			assert.OK(t, got.code == 1)
-			assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "))
+			assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "Main": `))
 			assert.OK(t, strings.Contains(got.stderr, c.want))
 			assert.OK(t, f.request() == nil)
 		})
 	}
 }
 
-func TestSignoffChecksParallelGroup(t *testing.T) {
-	config := strings.Replace(signoffSteps, "    steps:", "    parallel: 2\n    steps:", 1)
+func TestSignoffWatchesParallelChecks(t *testing.T) {
 	const dirty = "the working tree had uncommitted changes during the run"
-	for name, c := range map[string]struct{ stepB, want string }{
-		"clean":      {"true", ""},
-		"dirtied":    {"touch new.txt", dirty},
-		"moved HEAD": {"git checkout -q --detach HEAD~ && git checkout -q main", "HEAD moved during the run"},
+	const undone = "touch new.txt; sleep 0.5; rm new.txt"
+	for name, c := range map[string]struct{ web, server, want string }{
+		"clean":      {"true", "true", ""},
+		"dirtied":    {"true", "touch new.txt", dirty},
+		"moved HEAD": {"true", "git checkout -q --detach HEAD~ && git checkout -q main", "HEAD moved during the run"},
+		// The limitation that the README describes.
+		"dirtied and cleaned": {"sleep 1", undone, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newSignoffFixture(t, config)
-			f.setenv("STEP_B", c.stepB)
+			f := newSignoffFixture(t, signoffChecks)
+			f.setenv("STEP_LINT", "true")
+			f.setenv("STEP_A", c.web)
+			f.setenv("STEP_B", c.server)
 			got := f.ci("--signoff")
 			if c.want == "" {
 				assert.OK(t, got.code == 0)
-				assert.OK(t, f.request() != nil)
+				assert.OK(t, len(f.contexts()) == 2)
 				return
 			}
 			assert.OK(t, got.code == 1)
-			assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "+c.want))
+			assert.OK(t, got.stderr == `ci: no signoff for "web", "my server": `+c.want+"\n")
 			assert.OK(t, f.request() == nil)
 		})
 	}
 
-	// A later group must not hide what the parallel group left behind.
-	f := newSignoffFixture(t, config+"  - {name: Later, steps: [{name: C, run: rm new.txt}]}\n")
-	f.setenv("STEP_B", "touch new.txt")
+	// While no step is running, ci also looks between two checks.
+	f := newSignoffFixture(t, `
+groups: {one: {concurrency: 1}}
+checks:
+  - {name: a, group: one, steps: [{name: s, run: touch new.txt}]}
+  - {name: b, group: one, steps: [{name: s, run: rm new.txt}]}
+`)
 	got := f.ci("--signoff")
 	assert.OK(t, got.code == 1)
-	assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "+dirty))
+	assert.OK(t, got.stderr == `ci: no signoff for "a", "b": `+dirty+"\n")
+	assert.OK(t, f.request() == nil)
 }
 
 func TestConfigPathWithSymlink(t *testing.T) {
@@ -908,7 +1050,7 @@ func TestConfigPathWithSymlink(t *testing.T) {
 		t.Helper()
 		assert.OK(t, got.code == 1)
 		assert.OK(t, strings.Contains(got.stdout, "\n"+other+"\n"))
-		assert.OK(t, strings.Contains(got.stderr, "ci: no signoff: "))
+		assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "Main": `))
 		assert.OK(t, f.request() == nil)
 	}
 	check(f.ci("--signoff", "--config", "link/../extra.yaml"))
@@ -920,21 +1062,22 @@ func TestConfigPathWithSymlink(t *testing.T) {
 	check(f.ciIn("link", "--signoff", "--config", "../extra.yaml"))
 }
 
-func TestSignoffRefusedFromConfigIsNotAnError(t *testing.T) {
-	f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n")
-	got := f.ci("--step", "A")
+func TestSignoffRefusedByDefaultIsNotAnError(t *testing.T) {
+	f := newSignoffFixture(t, signoffSteps)
+	f.write("new.txt", "")
+	got := f.ci()
 	assert.OK(t, got.code == 0)
-	assert.OK(t, got.stderr == "ci: no signoff: only some of the steps were selected\n")
+	assert.OK(t, got.stderr == `ci: no signoff for "Main": the working tree had uncommitted changes when the run started`+"\n")
 	assert.OK(t, f.request() == nil)
 }
 
 func TestSignoffRequestFails(t *testing.T) {
 	for _, args := range [][]string{{"--signoff"}, nil} {
-		f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n")
+		f := newSignoffFixture(t, signoffSteps)
 		f.setenv("GH_FAIL", "/statuses/")
 		got := f.ci(args...)
 		assert.OK(t, got.code == 1)
-		assert.OK(t, got.stderr == "ci: signoff failed: gh: Not Found (HTTP 404)\n")
+		assert.OK(t, got.stderr == `ci: signoff failed for "Main": gh: Not Found (HTTP 404)`+"\n")
 		assert.OK(t, f.request() == nil)
 	}
 }
@@ -960,9 +1103,9 @@ func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newSignoffFixture(t, signoffSteps+"signoff:\n  enabled: true\n")
+			f := newSignoffFixture(t, signoffSteps)
 			c.setup(f)
-			want := "ci: no signoff: cannot check whether HEAD is pushed: " + c.want + "\n"
+			want := `ci: no signoff for "Main": cannot check whether HEAD is pushed: ` + c.want + "\n"
 
 			got := f.ci()
 			assert.OK(t, got.code == 0)

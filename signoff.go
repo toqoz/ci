@@ -92,9 +92,8 @@ func newGuard(dir string) *guard {
 	return g
 }
 
-// check compares the working tree with the start of the run. Call it
-// immediately before a step or a parallel group starts, after it finishes, and
-// immediately before the signoff.
+// check compares the working tree with the start of the run. Call it while no
+// step is running, and immediately before each signoff.
 func (g *guard) check() {
 	if g.err != nil {
 		return
