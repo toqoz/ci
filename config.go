@@ -99,23 +99,22 @@ func findConfig() (string, error) {
 	return filepath.Join(root, configName), nil
 }
 
-// resolvePath returns the absolute path of the file that the system opens for
-// path. filepath.Abs is not enough: it removes ".." together with the symlink
-// before it, but the system follows the symlink first.
-func resolvePath(path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		dir, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		// Do not use filepath.Join here. It also removes "..".
-		path = dir + "/" + path
+// joinPath returns path relative to dir, unless path is absolute. It keeps
+// "..". filepath.Join removes ".." together with the symlink before it, but the
+// system follows the symlink first.
+func joinPath(dir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
 	}
-	return filepath.EvalSymlinks(path)
+	return dir + "/" + path
 }
 
 func loadConfig(path string) (*config, error) {
-	resolved, err := resolvePath(path)
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(joinPath(dir, path))
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}

@@ -152,9 +152,9 @@ func runStep(s step, dir string, signals <-chan os.Signal) (result, syscall.Sign
 	}
 
 	argv := s.Run.argv()
-	cwd := s.Cwd
-	if !filepath.IsAbs(cwd) {
-		cwd = filepath.Join(dir, cwd)
+	cwd, err := filepath.EvalSymlinks(joinPath(dir, s.Cwd))
+	if err != nil {
+		return finish(failed, err.Error()), 0
 	}
 	searchPath, ok := s.Env["PATH"]
 	if !ok {
@@ -211,10 +211,7 @@ func findProgram(name, searchPath, cwd string) (string, error) {
 		return name, nil
 	}
 	for _, dir := range filepath.SplitList(searchPath) {
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(cwd, dir)
-		}
-		if program, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+		if program, err := exec.LookPath(joinPath(cwd, dir) + "/" + name); err == nil {
 			return program, nil
 		}
 	}

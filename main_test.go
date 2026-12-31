@@ -271,6 +271,32 @@ cwd = "tools"
 	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Not in step PATH\n3/4 passed"))
 }
 
+func TestStepPathsFollowSymlinks(t *testing.T) {
+	f := newFixture(t, "")
+	// The system resolves link/.. to other. Removing ".." from the text gives
+	// the repository, which has a tool with the same name.
+	other := filepath.Join(f.repo, "..", "other")
+	must(t, os.MkdirAll(filepath.Join(other, "sub"), 0o755))
+	must(t, os.Symlink("../other/sub", filepath.Join(f.repo, "link")))
+	must(t, os.WriteFile(filepath.Join(other, "tool"), []byte("#!/bin/sh\necho right\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(f.repo, "tool"), []byte("#!/bin/sh\necho wrong\n"), 0o755))
+
+	for name, step := range map[string]string{
+		"cwd":           "run = ['./tool']\ncwd = 'link/..'",
+		"absolute cwd":  "run = ['./tool']\ncwd = '" + f.repo + "/link/..'",
+		"PATH":          "run = ['tool']\nenv = { PATH = 'link/..:/usr/bin:/bin' }",
+		"absolute PATH": "run = ['tool']\nenv = { PATH = '" + f.repo + "/link/..:/usr/bin:/bin' }",
+		"cwd and PATH":  "run = ['tool']\ncwd = 'link'\nenv = { PATH = '..:/usr/bin:/bin' }",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.write("ci.toml", "[[step]]\nname = 'Tool'\n"+step+"\n")
+			got := f.ci()
+			assert.OK(t, got.code == 0)
+			assert.OK(t, strings.Contains(got.stdout, "\nright\n"))
+		})
+	}
+}
+
 func TestFindsConfig(t *testing.T) {
 	f := newFixture(t, "[[step]]\nname = 'Where'\nrun = 'basename \"$PWD\"'\n")
 	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))
