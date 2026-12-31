@@ -212,3 +212,8 @@ go run .
 ## License
 
 [BSD 3-Clause](LICENSE)
+
+## See also
+
+- [Rails `ActiveSupport::ContinuousIntegration`](https://redirect.github.com/rails/rails/blob/main/activesupport/lib/active_support/continuous_integration.rb): a Ruby DSL for CI steps, which `bin/ci` runs from `config/ci.rb`.
+- [gh-signoff](https://redirect.github.com/basecamp/gh-signoff): a GitHub CLI extension that signs off commits with a commit status.
