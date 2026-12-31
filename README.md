@@ -174,16 +174,6 @@ In both cases, `ci` exits with 1 if the request that sets the status fails.
 `ci` checks the working tree and `HEAD` before the run and after each step. For a parallel group, it checks once after all steps of the group finish.
 Do not edit files during a run. `ci` does not see an edit that is undone before the next check.
 
-### Use it with gh-signoff
-
-By default, `ci` sets the same status as `gh signoff` from [gh-signoff](https://redirect.github.com/basecamp/gh-signoff): `success`, with the name `signoff`.
-A ruleset or branch protection that `gh signoff install` created for `signoff` works as is.
-
-Two things differ:
-
-- `ci` sets one status. If you require partial signoffs such as `signoff/tests`, set `context` to that full name. One run cannot set several of them.
-- `ci` never sets a `failure` status, as `gh signoff fail` does. After a failed run, the commit keeps the status it had.
-
 ### Require a signoff before merging
 
 1. Sign off one commit so that GitHub knows the status name.
