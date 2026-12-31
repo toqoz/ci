@@ -94,10 +94,12 @@ func decodeScalar(node *yaml.Node, out any, want string, tags ...string) error {
 	if node.Kind != yaml.ScalarNode {
 		return fmt.Errorf("line %d: expected %s", node.Line, want)
 	}
-	if !slices.Contains(tags, node.ShortTag()) {
+	// Decode fails if an explicit tag does not fit the value. Its error does
+	// not always have a line.
+	if !slices.Contains(tags, node.ShortTag()) || node.Decode(out) != nil {
 		return fmt.Errorf("line %d: expected %s, not %q", node.Line, want, node.Value)
 	}
-	return node.Decode(out)
+	return nil
 }
 
 // timeout is the limit for a step. The zero value means no limit.
@@ -269,11 +271,9 @@ func decode(data []byte, c *config) error {
 }
 
 // findKey returns the nodes of a key and its value in a mapping, or nil. It
-// follows aliases and merge keys.
+// follows aliases and merge keys. An alias key gives the node with the anchor.
 func findKey(mapping *yaml.Node, name string) (key, value *yaml.Node) {
-	if mapping.Kind == yaml.AliasNode {
-		mapping = mapping.Alias
-	}
+	mapping = resolveAlias(mapping)
 	if mapping.Kind == yaml.SequenceNode { // The value of a merge key.
 		for _, source := range mapping.Content {
 			if key, value = findKey(source, name); key != nil {
@@ -284,7 +284,7 @@ func findKey(mapping *yaml.Node, name string) (key, value *yaml.Node) {
 	}
 	var merged *yaml.Node
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
-		key, value = mapping.Content[i], mapping.Content[i+1]
+		key, value = resolveAlias(mapping.Content[i]), mapping.Content[i+1]
 		if key.ShortTag() == "!!merge" {
 			merged = value
 		} else if key.Value == name {
@@ -297,20 +297,33 @@ func findKey(mapping *yaml.Node, name string) (key, value *yaml.Node) {
 	return nil, nil
 }
 
+// resolveAlias returns the node that an alias stands for, or node itself.
+func resolveAlias(node *yaml.Node) *yaml.Node {
+	if node.Kind == yaml.AliasNode {
+		return node.Alias
+	}
+	return node
+}
+
 // checkNodes returns an error for what the library accepts silently. It treats
-// a key without a value as absent, and it ignores explicit tags on lists and
-// mappings. The types of the config check the tags of other values.
+// a key without a value as absent, ignores explicit tags on lists and mappings,
+// and misses duplicate keys if one of them is an alias. It also returns an error
+// with a line for a scalar that does not fit its explicit tag. The types of the
+// config check the tags of other values.
 func checkNodes(node *yaml.Node) error {
 	tag := node.ShortTag()
 	switch {
 	case node.Kind == yaml.ScalarNode && tag == "!!null":
 		return fmt.Errorf("line %d: a value is missing or null", node.Line)
+	case node.Kind == yaml.ScalarNode && node.Decode(new(any)) != nil:
+		return fmt.Errorf("line %d: %q does not fit the tag %s", node.Line, node.Value, tag)
 	case node.Kind == yaml.SequenceNode && tag != "!!seq":
 		return fmt.Errorf("line %d: a list cannot have the tag %s", node.Line, tag)
 	case node.Kind == yaml.MappingNode && tag != "!!map":
 		return fmt.Errorf("line %d: a mapping cannot have the tag %s", node.Line, tag)
 	}
 	if node.Kind == yaml.MappingNode {
+		lines := map[string]int{}
 		for i := 0; i < len(node.Content); i += 2 {
 			key := node.Content[i]
 			tag := key.ShortTag()
@@ -319,6 +332,11 @@ func checkNodes(node *yaml.Node) error {
 			if tag != "!!str" && tag != "!!null" && !merge {
 				return fmt.Errorf("line %d: a key must be a string", key.Line)
 			}
+			name := resolveAlias(key).Value
+			if first, ok := lines[name]; ok {
+				return fmt.Errorf("line %d: mapping key %q already defined at line %d", key.Line, name, first)
+			}
+			lines[name] = key.Line
 		}
 	}
 	for _, child := range node.Content {

@@ -539,7 +539,7 @@ func TestInvalidConfig(t *testing.T) {
 		oneStep("A", "run: !!map [echo, hello]"):     "line 5: a list cannot have the tag !!map",
 		oneStep("A", "run: !!str [echo, hello]"):     "line 5: a list cannot have the tag !!str",
 		oneStep("A", "run: !custom [echo, hello]"):   "line 5: a list cannot have the tag !custom",
-		oneStep("A", "run: [echo, !!int hello]"):     "line 5: run must be",
+		oneStep("A", "run: [echo, !!int hello]"):     `line 5: "hello" does not fit the tag !!int`,
 		oneStep("A", "run: !!seq echo"):              "line 5: run must be",
 		oneStep("A", "run: ls\nenv: !!seq {A: b}"):   "line 6: a mapping cannot have the tag !!seq",
 		oneStep("A", "run: ls\n!!binary Y3dk: ."):    "line 6: a key must be a string",
@@ -574,6 +574,23 @@ func TestInvalidConfig(t *testing.T) {
 		valid + key + "cwd: [a]\n":                             "line 6: expected a string",
 		valid + "      - {name: a, run: ls}\n":                 `step "a": another step of the check has the same name`,
 		valid + "  - {name: g, steps: [{name: B, run: ls}]}\n": `line 6: check "g": another check has the same name`,
+
+		// The library does not see that an alias repeats a key.
+		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"groups:\n  g: {concurrency: 1}\n  *g : {concurrency: 2}\n": `line 7: mapping key "g" already defined at line 6`,
+		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"groups:\n  *g : {concurrency: 2}\n  g: {concurrency: 1}\n": `line 7: mapping key "g" already defined at line 6`,
+		oneStep("&n A", "run: ls\nenv:\n  *n : a\n  A: b"): `line 8: mapping key "A" already defined at line 7`,
+		oneStep("&n run", "run: ls\n*n : pwd"):             `line 6: mapping key "run" already defined at line 5`,
+		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"groups:\n  *g : {}\n": `line 3: group "g": concurrency is required`,
+
+		// The library reports these without a line.
+		valid + "    signoff: !!bool 1\n":       `ci.yaml: line 6: "1" does not fit the tag !!bool`,
+		grouped + "{concurrency: !!int 2.5}\n":  `ci.yaml: line 8: "2.5" does not fit the tag !!int`,
+		grouped + "!!int x\n":                   `ci.yaml: line 8: "x" does not fit the tag !!int`,
+		valid + key + "timeout: !!float soon\n": `ci.yaml: line 6: "soon" does not fit the tag !!float`,
+		grouped + "{concurrency: !!int 1e3}\n":  "ci.yaml: line 8: ",
 
 		valid + "    parallel: 2\n":                            "line 6: field parallel not found",
 		valid + "    signoff: 1\n":                             `line 6: expected true or false, not "1"`,
@@ -639,7 +656,7 @@ checks:
       - name: fmt
         run: go vet ./...
   - name: test
-    group: heavy
+    group: &heavy heavy
     signoff: false
     steps:
       - name: unit
@@ -657,7 +674,7 @@ checks:
           <<: *env
           NUMBER: "1"
 groups:
-  heavy: {concurrency: 2}
+  *heavy : {concurrency: 2}
 `), 0o644))
 	c, err := loadConfig(path)
 	must(t, err)
