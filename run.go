@@ -38,8 +38,33 @@ func (r result) outcome() string {
 	return fmt.Sprintf("%s (%s)", r.status, r.detail)
 }
 
+// checkResult has a result for every selected step of a check, in config order.
+type checkResult struct {
+	check   check
+	steps   []result
+	elapsed time.Duration
+}
+
+// status sums up the steps. A check fails as soon as one of its steps does.
+func (c checkResult) status() status {
+	count := map[status]int{}
+	for _, s := range c.steps {
+		count[s.status]++
+	}
+	switch {
+	case count[failed]+count[timedOut] > 0:
+		return failed
+	case count[passed] == len(c.steps):
+		return passed
+	case count[notRun] == len(c.steps):
+		return notRun
+	}
+	return interrupted
+}
+
 type report struct {
-	results []result
+	// checks has a result for every selected check, in config order.
+	checks  []checkResult
 	elapsed time.Duration
 	// signal is the signal that stopped the run, or 0.
 	signal syscall.Signal
@@ -47,10 +72,10 @@ type report struct {
 	writeErr error
 }
 
-func (r report) count(s status) int {
+func (r report) countPassed() int {
 	n := 0
-	for _, result := range r.results {
-		if result.status == s {
+	for _, c := range r.checks {
+		if c.status() == passed {
 			n++
 		}
 	}
@@ -58,33 +83,42 @@ func (r report) count(s status) int {
 }
 
 func (r report) passed() bool {
-	return r.count(passed) == len(r.results)
+	return r.countPassed() == len(r.checks)
 }
 
 func (r report) print() error {
 	out := &stdout{}
 	fmt.Fprintln(out, "Summary")
+	const indent = "  " // Shows which steps belong to a check.
 	width := 0
-	for _, result := range r.results {
-		width = max(width, len([]rune(result.step.Name)))
+	for _, c := range r.checks {
+		width = max(width, len([]rune(c.check.Name.text)))
+		for _, s := range c.steps {
+			width = max(width, len([]rune(indent+s.step.Name)))
+		}
+	}
+	line := func(st status, name text, elapsed time.Duration, detail string) {
+		duration := "-"
+		if st != notRun {
+			duration = formatDuration(elapsed)
+		}
+		line := fmt.Sprintf("  %-11s  %-*s  %8s  %s", st, width, name, duration, detail)
+		fmt.Fprintln(out, strings.TrimRight(line, " "))
 	}
 	var failures []string
-	for _, result := range r.results {
-		elapsed := "-"
-		if result.status != notRun {
-			elapsed = formatDuration(result.elapsed)
-		}
-		line := fmt.Sprintf("  %-11s  %-*s  %8s  %s",
-			result.status, width, result.step.Name, elapsed, result.detail)
-		fmt.Fprintln(out, strings.TrimRight(line, " "))
-		if result.status == failed || result.status == timedOut {
-			failures = append(failures, string(result.step.Name))
+	for _, c := range r.checks {
+		line(c.status(), c.check.Name.text, c.elapsed, "")
+		for _, s := range c.steps {
+			line(s.status, indent+s.step.Name, s.elapsed, s.detail)
+			if s.status == failed || s.status == timedOut {
+				failures = append(failures, fmt.Sprintf("%s / %s", c.check.Name.text, s.step.Name))
+			}
 		}
 	}
 	if len(failures) > 0 {
 		fmt.Fprintln(out, "Failed:", strings.Join(failures, ", "))
 	}
-	fmt.Fprintf(out, "%d/%d passed in %s\n", r.count(passed), len(r.results), formatDuration(r.elapsed))
+	fmt.Fprintf(out, "%d/%d checks passed in %s\n", r.countPassed(), len(r.checks), formatDuration(r.elapsed))
 	return out.err
 }
 
@@ -110,46 +144,46 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm%02ds", seconds/60, seconds%60)
 }
 
-// runner runs groups of steps and collects the results.
+// runner runs checks and collects the results.
 type runner struct {
 	dir      string
+	groups   map[text]group
 	failFast bool
 	signals  chan os.Signal
-	// check runs before and after each step or parallel group.
-	check func()
+	// watch compares the working tree with the start of the run. It runs only
+	// while no step is running.
+	watch func()
 	// abort is closed when --fail-fast or a failed write stops the run.
 	abort   chan struct{}
 	aborted bool
-	// report has a result for every step from the start, in config order.
+	// report has every check and step from the start.
 	report
 }
 
-// runGroups runs the groups in order. It calls check before and after each step
-// or parallel group, while no step is running.
-func runGroups(groups []group, dir string, failFast bool, check func()) report {
-	r := &runner{dir: dir, failFast: failFast, check: check, signals: make(chan os.Signal, 2), abort: make(chan struct{})}
+// runChecks runs the checks. A single check streams its output. Several checks
+// run in parallel, within the limits of their groups. It calls watch between
+// steps and after the last one, whenever no step is running.
+func runChecks(checks []check, groups map[text]group, dir string, failFast bool, watch func()) report {
+	r := &runner{dir: dir, groups: groups, failFast: failFast, watch: watch, signals: make(chan os.Signal, 2), abort: make(chan struct{})}
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
 		// Leave signals alone that the caller ignores, as nohup does.
 		if !signal.Ignored(sig) {
 			signal.Notify(r.signals, sig)
 		}
 	}
-	for _, g := range groups {
-		for _, s := range g.Steps {
-			r.results = append(r.results, result{step: s, status: notRun})
+	for _, c := range checks {
+		steps := make([]result, len(c.Steps))
+		for i, s := range c.Steps {
+			steps[i] = result{step: s, status: notRun}
 		}
+		r.checks = append(r.checks, checkResult{check: c, steps: steps})
 	}
 
 	started := time.Now()
-	first := 0
-	for _, g := range groups {
-		end := first + len(g.Steps)
-		if g.limit() > 1 {
-			r.runParallel(first, end, g.limit())
-		} else {
-			r.runSequential(first, end)
-		}
-		first = end
+	if len(checks) == 1 {
+		r.runSingle(&r.checks[0])
+	} else {
+		r.runParallel()
 	}
 	r.elapsed = time.Since(started)
 
@@ -189,23 +223,22 @@ func (r *runner) stop() {
 	}
 }
 
-func (r *runner) title(i int) string {
-	return fmt.Sprintf("[%d/%d] %s", i+1, len(r.results), r.results[i].step.Name)
+// header returns the line before the output of step i.
+func (c *checkResult) header(i int) string {
+	return fmt.Sprintf("==> [%d/%d] %s\n", i+1, len(c.steps), c.steps[i].step.Name)
 }
 
-func (r *runner) header(i int) string {
-	return fmt.Sprintf("==> %s\n", r.title(i))
-}
-
-func (r *runner) footer(i int) string {
-	res := r.results[i]
+// footer returns the line after the output of step i.
+func (c *checkResult) footer(i int) string {
+	res := c.steps[i]
 	return fmt.Sprintf("<== %s in %s\n\n", res.outcome(), formatDuration(res.elapsed))
 }
 
-// runSequential runs the steps from first up to end one after another. Their
-// output goes directly to the output of ci.
-func (r *runner) runSequential(first, end int) {
-	for i := first; i < end; i++ {
+// runSingle runs the steps of the only check. Their output goes directly to the
+// output of ci.
+func (r *runner) runSingle(c *checkResult) {
+	started := time.Now()
+	for i := range c.steps {
 		// A signal may have arrived while no step was running.
 		if r.signal == 0 {
 			r.signal = pending(r.signals)
@@ -213,19 +246,20 @@ func (r *runner) runSequential(first, end int) {
 		if r.stopping() {
 			return
 		}
-		if _, err := fmt.Print(r.header(i)); err != nil {
+		if _, err := fmt.Print(c.header(i)); err != nil {
 			r.failWrite(err)
 			return
 		}
 		// Printing can take any amount of time, so check on both sides of it.
-		r.check()
-		p := startStep(r.results[i].step, r.dir, os.Stdout, os.Stderr)
-		r.results[i], r.signal = p.wait(r.signals, nil, func() {})
-		r.check()
-		if r.results[i].status != passed {
+		r.watch()
+		p := startStep(c.steps[i].step, r.dir, os.Stdout, os.Stderr)
+		c.steps[i], r.signal = p.wait(r.signals, nil, func() {})
+		c.elapsed = time.Since(started)
+		r.watch()
+		if c.steps[i].status != passed {
 			r.fail()
 		}
-		if _, err := fmt.Print(r.footer(i)); err != nil {
+		if _, err := fmt.Print(c.footer(i)); err != nil {
 			r.failWrite(err)
 		}
 	}

@@ -17,59 +17,83 @@ import (
 // progressInterval is the time between updates of the progress line.
 const progressInterval = 500 * time.Millisecond
 
-// job is a running step of a parallel group.
+// activeCheck is a check that has started and not finished. It occupies a slot
+// of its group.
+type activeCheck struct {
+	*checkResult
+	index   int
+	started time.Time
+	// next is the index of the step that starts next.
+	next int
+	// job is the running step, or nil between two steps.
+	job *job
+	// outputs has the file with the output of each step that has started. A
+	// path is empty if the file could not be created.
+	outputs []string
+}
+
+// job is a running step.
 type job struct {
 	*process
-	index int
-	// output is the path of the file with the output, or empty.
-	output string
 	// signals passes on the signals that ci receives.
 	signals chan os.Signal
 	result  result
 }
 
-// event tells the scheduler that a job reached its timeout or finished.
+// event tells the scheduler that the running step of a check reached its
+// timeout or finished.
 type event struct {
-	job      *job
+	check    *activeCheck
 	finished bool
 }
 
-// runParallel runs the steps from first up to end, at most limit at the same
-// time. It starts them in order and prints the output of each one when it
+// runParallel runs the checks at the same time, within the limits of their
+// groups. It starts them in order and prints the output of each one when it
 // finishes. Only this goroutine changes r. It never waits for stdout while a
 // step is running, so that it can always stop the steps.
-func (r *runner) runParallel(first, end, limit int) {
-	if r.stopping() {
-		return
+func (r *runner) runParallel() {
+	var active []*activeCheck
+	started := make([]bool, len(r.checks))
+	steps := 0
+	for _, c := range r.checks {
+		steps += len(c.steps)
 	}
-	var running []*job
-	// A job sends at most two events, so sending never blocks.
-	events := make(chan event, 2*(end-first))
+	// A step sends at most two events, so sending never blocks.
+	events := make(chan event, 2*steps)
 	// If this fails, dir is empty and startJob reports the same problem.
 	dir, _ := os.MkdirTemp("", "ci-output-")
 	defer os.RemoveAll(dir)
 
-	out := newPrinter(end - first)
+	out := newPrinter(len(r.checks))
+	stepRunning := func(a *activeCheck) bool { return a.job != nil }
 	handle := func(e event) {
 		if !e.finished {
 			r.fail() // Do not wait until the step has stopped.
 			return
 		}
-		j := e.job
-		running = slices.DeleteFunc(running, func(other *job) bool { return other == j })
-		r.results[j.index] = j.result
-		if j.result.status == failed || j.result.status == timedOut {
+		a := e.check
+		res := a.job.result
+		a.steps[a.next] = res
+		a.elapsed = time.Since(a.started)
+		a.job = nil
+		a.next++
+		if res.status == failed || res.status == timedOut {
 			r.fail()
 		}
-		out.block(r.header(j.index), j.output, r.footer(j.index), running)
+		if !slices.ContainsFunc(active, stepRunning) {
+			r.watch()
+		}
 	}
 	interrupt := func(sig syscall.Signal) {
 		if r.signal == 0 {
 			r.signal = sig
 		}
-		for _, j := range running {
+		for _, a := range active {
+			if a.job == nil {
+				continue
+			}
 			select {
-			case j.signals <- sig:
+			case a.job.signals <- sig:
 			default: // The signals in the channel already kill the step.
 			}
 		}
@@ -82,8 +106,6 @@ func (r *runner) runParallel(first, end, limit int) {
 		tick = ticker.C
 	}
 
-	r.check() // Printing the previous group can take any amount of time.
-	next := first
 	for {
 		// Handle everything that has happened before starting another step.
 		select {
@@ -98,26 +120,27 @@ func (r *runner) runParallel(first, end, limit int) {
 			continue
 		default:
 		}
-		if next < end && len(running) < limit && !r.stopping() {
-			out.started(r.title(next))
-			j := r.startJob(next, dir)
-			running = append(running, j)
-			next++
-			if j.err != nil {
-				j.result, _ = j.wait(nil, nil, nil)
-				events <- event{j, true}
-				continue
+		// Continue or finish the checks that are between two steps.
+		if i := slices.IndexFunc(active, func(a *activeCheck) bool { return a.job == nil }); i >= 0 {
+			a := active[i]
+			if a.next < len(a.steps) && !r.stopping() {
+				r.startJob(a, dir, events)
+			} else {
+				active = slices.Delete(active, i, i+1)
+				out.block(r.title(a.index), a, active)
 			}
-			go func() {
-				j.result, _ = j.wait(j.signals, r.abort, func() { events <- event{j, false} })
-				events <- event{j, true}
-			}()
 			continue
 		}
-		if len(running) == 0 {
+		if i := r.nextCheck(started, active); i >= 0 && !r.stopping() {
+			started[i] = true
+			out.started(r.title(i))
+			active = append(active, &activeCheck{checkResult: &r.checks[i], index: i, started: time.Now()})
+			continue
+		}
+		if len(active) == 0 {
 			break
 		}
-		out.progress(running)
+		out.progress(active)
 		select {
 		case e := <-events:
 			handle(e)
@@ -127,9 +150,6 @@ func (r *runner) runParallel(first, end, limit int) {
 			r.failWrite(err)
 		case <-tick:
 		}
-	}
-	if next > first {
-		r.check()
 	}
 
 	// No step is running, but stdout can still be blocked.
@@ -155,22 +175,58 @@ func (r *runner) runParallel(first, end, limit int) {
 	}
 }
 
-// startJob starts step i with its output in a new file in dir.
-func (r *runner) startJob(i int, dir string) *job {
-	j := &job{index: i, signals: make(chan os.Signal, 2)}
-	s := r.results[i].step
+// nextCheck returns the index of the first check that has not started and whose
+// group has a free slot, or -1.
+func (r *runner) nextCheck(started []bool, active []*activeCheck) int {
+	busy := map[text]int{}
+	for _, a := range active {
+		busy[a.check.Group.text]++
+	}
+	for i, c := range r.checks {
+		if started[i] {
+			continue
+		}
+		// A check without a group has no limit.
+		g, limited := r.groups[c.check.Group.text]
+		if !limited || busy[c.check.Group.text] < int(*g.Concurrency) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (r *runner) title(i int) string {
+	return fmt.Sprintf("[%d/%d] %s", i+1, len(r.checks), r.checks[i].check.Name.text)
+}
+
+// startJob starts the next step of a with its output in a new file in dir. The
+// step reports to events.
+func (r *runner) startJob(a *activeCheck, dir string, events chan<- event) {
+	s := a.steps[a.next].step
+	j := &job{signals: make(chan os.Signal, 2)}
+	a.job = j
 	output, err := os.CreateTemp(dir, "ci-output-")
 	if err != nil {
+		a.outputs = append(a.outputs, "")
 		j.process = &process{step: s, started: time.Now(), err: err}
-		return j
+	} else {
+		// The step has its own descriptor. Many finished checks can wait for a
+		// slow stdout, so do not keep one open for each step.
+		defer output.Close()
+		a.outputs = append(a.outputs, output.Name())
+		// One file for both keeps stdout and stderr in the order of the writes.
+		j.process = startStep(s, r.dir, output, output)
 	}
-	// The step has its own descriptor. Many finished steps can wait for a slow
-	// stdout, so do not keep one open for each.
-	defer output.Close()
-	j.output = output.Name()
-	// One file for both keeps stdout and stderr in the order of the writes.
-	j.process = startStep(s, r.dir, output, output)
-	return j
+	if j.err != nil {
+		// Report this before another check can start.
+		j.result, _ = j.wait(nil, nil, nil)
+		events <- event{a, true}
+		return
+	}
+	go func() {
+		j.result, _ = j.wait(j.signals, r.abort, func() { events <- event{a, false} })
+		events <- event{a, true}
+	}()
 }
 
 // printOutput copies the file to stdout, ends it with a newline, and deletes
@@ -217,18 +273,19 @@ type printer struct {
 
 type message struct {
 	header string
-	output string
+	// check is a finished check whose steps to print, or nil.
+	check  *activeCheck
 	footer string
 	// progress is the progress line to show afterwards, if any.
 	progress string
 }
 
-func newPrinter(steps int) *printer {
+func newPrinter(checks int) *printer {
 	p := &printer{
 		isTerminal: term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("TERM") != "dumb",
-		// There is room for the start and the block of each step, and for one
+		// There is room for the start and the block of each check, and for one
 		// progress line.
-		messages: make(chan message, 2*steps+1),
+		messages: make(chan message, 2*checks+1),
 		done:     make(chan struct{}),
 		failed:   make(chan error, 1),
 		stdout:   &stdout{},
@@ -256,8 +313,14 @@ func (p *printer) print(m message) {
 		fmt.Fprint(p.stdout, "\r\x1b[K")
 	}
 	fmt.Fprint(p.stdout, m.header)
-	if m.output != "" {
-		p.printOutput(m.output)
+	if m.check != nil {
+		for i, output := range m.check.outputs {
+			fmt.Fprint(p.stdout, m.check.header(i))
+			if output != "" {
+				p.printOutput(output)
+			}
+			fmt.Fprint(p.stdout, m.check.footer(i))
+		}
 	}
 	fmt.Fprint(p.stdout, m.footer)
 	if p.isTerminal && m.progress != "" {
@@ -266,22 +329,28 @@ func (p *printer) print(m message) {
 	}
 }
 
-// started prints that a step started. In a terminal, the progress line shows it.
+// started prints that a check started. In a terminal, the progress line shows it.
 func (p *printer) started(title string) {
 	if !p.isTerminal {
 		p.messages <- message{header: "--- " + title + " started\n"}
 	}
 }
 
-// block prints the output of a finished step, and then the steps in running.
-func (p *printer) block(header, output, footer string, running []*job) {
-	p.messages <- message{header, output, footer, progressLine(running)}
+// block prints the steps of a finished check, and then the checks in active.
+// Nothing may change the finished check afterwards.
+func (p *printer) block(title string, finished *activeCheck, active []*activeCheck) {
+	p.messages <- message{
+		header:   "=== " + title + "\n",
+		check:    finished,
+		footer:   fmt.Sprintf("=== %s %s in %s\n\n", title, finished.status(), formatDuration(finished.elapsed)),
+		progress: progressLine(active),
+	}
 }
 
 // progress updates the progress line, unless older messages are still waiting.
-func (p *printer) progress(running []*job) {
+func (p *printer) progress(active []*activeCheck) {
 	if p.isTerminal && len(p.messages) == 0 {
-		p.messages <- message{progress: progressLine(running)}
+		p.messages <- message{progress: progressLine(active)}
 	}
 }
 
@@ -291,16 +360,16 @@ func (p *printer) close() <-chan struct{} {
 	return p.done
 }
 
-func progressLine(running []*job) string {
-	if len(running) == 0 {
+func progressLine(active []*activeCheck) string {
+	if len(active) == 0 {
 		return ""
 	}
-	var steps []string
-	for _, j := range running {
-		steps = append(steps, fmt.Sprintf("%s %ds",
-			escapeControl(string(j.step.Name)), int(time.Since(j.started).Seconds())))
+	var checks []string
+	for _, a := range active {
+		checks = append(checks, fmt.Sprintf("%s %ds",
+			escapeControl(string(a.check.Name.text)), int(time.Since(a.started).Seconds())))
 	}
-	return "Running: " + strings.Join(steps, ", ")
+	return "Running: " + strings.Join(checks, ", ")
 }
 
 // escapeControl replaces control characters, such as newlines, with Go escape

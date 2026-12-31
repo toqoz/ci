@@ -1,4 +1,5 @@
-// Command ci runs the steps in ci.yaml, group by group, and reports the results.
+// Command ci runs the checks in ci.yaml, reports the results, and signs off the
+// commit.
 package main
 
 import (
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,16 +17,16 @@ import (
 
 const usage = `Usage: ci [options]
 
-Run the steps in ci.yaml, group by group.
+Run the checks in ci.yaml in parallel and sign off the ones that pass.
 
 Options:
-  --group NAME    run the steps in this group (repeatable)
-  --step NAME     run this step (repeatable)
+  --check NAME    run this check (repeatable)
+  --step NAME     run the steps with this name, without signoff (repeatable)
   --fail-fast     stop at the first failure
-  --list          list the steps and exit
+  --list          list the checks and exit
   --config PATH   read this file instead of ci.yaml
-  --signoff       set a commit status on HEAD if every step passes
-  --no-signoff    do not sign off, even if the config enables it
+  --signoff       fail if a check with signoff enabled cannot be signed off
+  --no-signoff    do not sign off any check
   --help          show this help
 `
 
@@ -36,11 +38,12 @@ const (
 
 type options struct {
 	config   string
-	groups   []string
+	checks   []string
 	steps    []string
 	failFast bool
 	list     bool
-	// signoff is nil if the command line leaves the choice to the config.
+	// signoff is true if signoff is required, false if it is off, and nil if
+	// ci signs off when it can.
 	signoff *bool
 }
 
@@ -57,7 +60,7 @@ func parseOptions(args []string) (options, error) {
 			return nil
 		}
 	}
-	flags.Func("group", "", appendTo(&o.groups))
+	flags.Func("check", "", appendTo(&o.checks))
 	flags.Func("step", "", appendTo(&o.steps))
 	setSignoff := func(enable bool) func(string) error {
 		return func(value string) error {
@@ -124,30 +127,34 @@ func run(args []string) int {
 		complain("%v", err)
 		return exitUsage
 	}
-	groups, err := selectSteps(conf.Groups, opts.groups, opts.steps)
+	checks, err := selectChecks(conf.Checks, opts.checks, opts.steps)
 	if err != nil {
 		complain("%v", err)
 		return exitUsage
 	}
 	if opts.list {
-		if err := printSteps(groups); err != nil {
+		if err := printChecks(checks); err != nil {
 			return writeFailed(err)
 		}
 		return exitOK
 	}
 
-	signoff := bool(conf.Signoff.Enabled)
-	if opts.signoff != nil {
-		signoff = *opts.signoff
+	required := opts.signoff != nil && *opts.signoff
+	signoff := opts.signoff == nil || *opts.signoff
+	if signoff && !slices.ContainsFunc(checks, check.signsOff) {
+		if required {
+			complain("nothing to sign off: signoff is false for every selected check")
+		}
+		signoff = false
 	}
 	var g *guard
-	check := func() {}
+	watch := func() {}
 	if signoff {
 		g = newGuard(conf.dir)
-		check = g.check
+		watch = g.check
 	}
 
-	report := runGroups(groups, conf.dir, opts.failFast, check)
+	report := runChecks(checks, conf.Groups, conf.dir, opts.failFast, watch)
 	if report.writeErr == nil {
 		report.writeErr = report.print()
 	}
@@ -157,57 +164,90 @@ func run(args []string) int {
 	if report.writeErr != nil {
 		return writeFailed(report.writeErr)
 	}
+	code := exitOK
 	if !report.passed() {
-		if signoff {
-			complain("no signoff: not every step passed")
+		code = exitFailed
+	}
+	if signoff {
+		if len(opts.steps) > 0 && g.err == nil {
+			g.err = errors.New("--step selects only some of the steps")
 		}
-		return exitFailed
-	}
-	if !signoff {
-		return exitOK
-	}
-
-	refusal := g.err
-	if len(report.results) < countSteps(conf.Groups) {
-		refusal = errors.New("only some of the steps were selected")
-	}
-	if refusal == nil {
-		refusal = checkPushed(conf.dir, g.start.head)
-	}
-	if refusal == nil {
-		// Printing and asking GitHub took time since the last check.
-		g.check()
-		refusal = g.err
-	}
-	if refusal != nil {
-		complain("no signoff: %v", refusal)
-		// An explicit request that was not met is an error. A default from the
-		// config is not, so that partial and work-in-progress runs stay usable.
-		if opts.signoff != nil {
-			return exitFailed
+		if signoffCode := signOff(report, g, required); signoffCode != exitOK {
+			code = signoffCode
 		}
-		return exitOK
 	}
-
-	description := fmt.Sprintf("%d/%d steps passed in %s",
-		len(report.results), len(report.results), formatDuration(report.elapsed))
-	if err := postSignoff(conf.dir, g.start.head, string(conf.Signoff.Context), description); err != nil {
-		complain("signoff failed: %v", err)
-		return exitFailed
-	}
-	if _, err := fmt.Printf("Signed off %.12s as %q\n", g.start.head, conf.Signoff.Context); err != nil {
-		return writeFailed(err)
-	}
-	return exitOK
+	return code
 }
 
-func printSteps(groups []group) error {
+// signOff sets a commit status for each check that passed, unless the check
+// turns signoff off. It returns the exit code for the signoff alone.
+func signOff(report report, g *guard, required bool) int {
+	var ready []checkResult
+	var notPassed []string
+	for _, c := range report.checks {
+		if !c.check.signsOff() {
+			continue
+		}
+		if c.status() == passed {
+			ready = append(ready, c)
+		} else {
+			notPassed = append(notPassed, strconv.Quote(string(c.check.Name.text)))
+		}
+	}
+	if len(notPassed) > 0 {
+		complain("no signoff for %s: not every step passed", strings.Join(notPassed, ", "))
+	}
+	if len(ready) == 0 {
+		return exitOK // The failed checks already make ci fail.
+	}
+
+	if g.err == nil {
+		g.err = checkPushed(g.dir, g.start.head)
+	}
+	code := exitOK
+	for i, c := range ready {
+		// Printing and asking GitHub took time since the last check.
+		g.check()
+		if g.err != nil {
+			var names []string
+			for _, c := range ready[i:] {
+				names = append(names, strconv.Quote(string(c.check.Name.text)))
+			}
+			complain("no signoff for %s: %v", strings.Join(names, ", "), g.err)
+			// An explicit request that was not met is an error. The default is
+			// not, so that partial and work-in-progress runs stay usable.
+			if required {
+				code = exitFailed
+			}
+			break
+		}
+		context := "signoff/" + string(c.check.Name.text)
+		description := fmt.Sprintf("%d/%d steps passed in %s",
+			len(c.steps), len(c.steps), formatDuration(c.elapsed))
+		if err := postSignoff(g.dir, g.start.head, context, description); err != nil {
+			complain("signoff failed for %q: %v", c.check.Name.text, err)
+			code = exitFailed
+			continue
+		}
+		if _, err := fmt.Printf("Signed off %.12s as %q\n", g.start.head, context); err != nil {
+			return writeFailed(err)
+		}
+	}
+	return code
+}
+
+func printChecks(checks []check) error {
 	out := &stdout{}
-	for _, g := range groups {
-		for _, s := range g.Steps {
-			fmt.Fprintf(out, "%s [%s]\n", s.Name, g.Name)
+	for _, c := range checks {
+		fmt.Fprint(out, c.Name.text)
+		if c.Group != (located{}) {
+			fmt.Fprintf(out, " (group: %s)", c.Group.text)
+		}
+		fmt.Fprintln(out)
+		for _, s := range c.Steps {
+			fmt.Fprintf(out, "  %s\n", s.Name)
 			for line := range strings.Lines(s.Run.String()) {
-				fmt.Fprintf(out, "    %s\n", strings.TrimRight(line, "\n"))
+				fmt.Fprintf(out, "      %s\n", strings.TrimRight(line, "\n"))
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,31 +19,31 @@ import (
 const configName = "ci.yaml"
 
 type config struct {
-	Groups  []group       `yaml:"groups"`
-	Signoff signoffConfig `yaml:"signoff"`
+	Groups map[text]group `yaml:"groups"`
+	Checks []check        `yaml:"checks"`
 
 	// dir is the directory of the config file. Steps run relative to it.
 	dir string
+	// groupLines has the line of each group in the config file.
+	groupLines map[text]int
 }
 
-type signoffConfig struct {
-	Enabled toggle `yaml:"enabled"`
-	Context text   `yaml:"context"`
-}
-
+// group limits how many of the checks that name it run at the same time.
 type group struct {
-	Name text `yaml:"name"`
-	// Parallel is how many steps may run at the same time, or nil for one.
-	Parallel *count `yaml:"parallel"`
-	Steps    []step `yaml:"steps"`
+	Concurrency *count `yaml:"concurrency"`
 }
 
-// limit returns how many steps of the group may run at the same time.
-func (g group) limit() int {
-	if g.Parallel == nil {
-		return 1
-	}
-	return int(*g.Parallel)
+type check struct {
+	Name located `yaml:"name"`
+	// Group is the zero value if the check is not in a group.
+	Group   located `yaml:"group"`
+	Signoff *toggle `yaml:"signoff"`
+	Steps   []step  `yaml:"steps"`
+}
+
+// signsOff reports whether the check gets a commit status when it passes.
+func (c check) signsOff() bool {
+	return c.Signoff == nil || bool(*c.Signoff)
 }
 
 type step struct {
@@ -60,6 +61,17 @@ type (
 	count  int
 	toggle bool
 )
+
+// located is a string with its line in the config file.
+type located struct {
+	text
+	line int
+}
+
+func (l *located) UnmarshalYAML(node *yaml.Node) error {
+	l.line = node.Line
+	return l.text.UnmarshalYAML(node)
+}
 
 // matches reports whether two names are the same, ignoring case.
 func (t text) matches(other text) bool {
@@ -204,10 +216,7 @@ func loadConfig(path string) (*config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}
-	c := &config{
-		Signoff: signoffConfig{Context: "signoff"},
-		dir:     filepath.Dir(resolved),
-	}
+	c := &config{dir: filepath.Dir(resolved)}
 	if err := decode(data, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -245,7 +254,47 @@ func decode(data []byte, c *config) error {
 		message, _, _ := strings.Cut(mismatch.Errors[0], " in type ")
 		return errors.New(message)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	c.groupLines = map[text]int{}
+	if _, groups := findKey(root.Content[0], "groups"); groups != nil {
+		for name := range c.Groups {
+			if key, _ := findKey(groups, string(name)); key != nil {
+				c.groupLines[name] = key.Line
+			}
+		}
+	}
+	return nil
+}
+
+// findKey returns the nodes of a key and its value in a mapping, or nil. It
+// follows aliases and merge keys.
+func findKey(mapping *yaml.Node, name string) (key, value *yaml.Node) {
+	if mapping.Kind == yaml.AliasNode {
+		mapping = mapping.Alias
+	}
+	if mapping.Kind == yaml.SequenceNode { // The value of a merge key.
+		for _, source := range mapping.Content {
+			if key, value = findKey(source, name); key != nil {
+				return key, value
+			}
+		}
+		return nil, nil
+	}
+	var merged *yaml.Node
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		key, value = mapping.Content[i], mapping.Content[i+1]
+		if key.ShortTag() == "!!merge" {
+			merged = value
+		} else if key.Value == name {
+			return key, value
+		}
+	}
+	if merged != nil {
+		return findKey(merged, name)
+	}
+	return nil, nil
 }
 
 // checkNodes returns an error for what the library accepts silently. It treats
@@ -281,58 +330,81 @@ func checkNodes(node *yaml.Node) error {
 }
 
 func (c *config) validate() error {
-	if len(c.Groups) == 0 {
-		return errors.New("at least one group is required")
+	if len(c.Checks) == 0 {
+		return errors.New("at least one check is required")
 	}
-	if c.Signoff.Context == "" {
-		return errors.New("signoff: context must not be empty")
+	groups := slices.SortedFunc(maps.Keys(c.Groups), func(a, b text) int {
+		return c.groupLines[a] - c.groupLines[b]
+	})
+	for _, name := range groups {
+		if strings.TrimSpace(string(name)) == "" {
+			return fmt.Errorf("line %d: a group name must not be empty", c.groupLines[name])
+		}
+		limit := c.Groups[name].Concurrency
+		if limit == nil {
+			return fmt.Errorf("line %d: group %q: concurrency is required", c.groupLines[name], name)
+		}
+		if *limit < 1 {
+			return fmt.Errorf("line %d: group %q: concurrency must be at least 1", c.groupLines[name], name)
+		}
 	}
-	var groups, steps []text
-	for i, g := range c.Groups {
-		if strings.TrimSpace(string(g.Name)) == "" {
-			return fmt.Errorf("group %d: name is required", i+1)
+	var names []text
+	used := map[text]bool{}
+	for i, check := range c.Checks {
+		name := check.Name.text
+		if strings.TrimSpace(string(name)) == "" {
+			return fmt.Errorf("check %d: name is required", i+1)
 		}
-		if slices.ContainsFunc(groups, g.Name.matches) {
-			return fmt.Errorf("group %q: another group has the same name", g.Name)
+		if slices.ContainsFunc(names, name.matches) {
+			return fmt.Errorf("line %d: check %q: another check has the same name", check.Name.line, name)
 		}
-		groups = append(groups, g.Name)
-		if g.limit() < 1 {
-			return fmt.Errorf("group %q: parallel must be at least 1", g.Name)
-		}
-		if len(g.Steps) == 0 {
-			return fmt.Errorf("group %q: at least one step is required", g.Name)
-		}
-		for j, s := range g.Steps {
-			if strings.TrimSpace(string(s.Name)) == "" {
-				return fmt.Errorf("group %q: step %d: name is required", g.Name, j+1)
+		names = append(names, name)
+		if check.Group != (located{}) {
+			if _, ok := c.Groups[check.Group.text]; !ok {
+				return fmt.Errorf("line %d: check %q: group %q is not defined", check.Group.line, name, check.Group.text)
 			}
-			if slices.ContainsFunc(steps, s.Name.matches) {
-				return fmt.Errorf("step %q: another step has the same name", s.Name)
-			}
-			steps = append(steps, s.Name)
-			if s.Run.empty() {
-				return fmt.Errorf("step %q: run is required", s.Name)
-			}
+			used[check.Group.text] = true
+		}
+		if err := validateSteps(check.Steps); err != nil {
+			return fmt.Errorf("check %q: %w", name, err)
+		}
+	}
+	for _, name := range groups {
+		if !used[name] {
+			return fmt.Errorf("line %d: group %q: no check uses this group", c.groupLines[name], name)
 		}
 	}
 	return nil
 }
 
-func countSteps(groups []group) int {
-	n := 0
-	for _, g := range groups {
-		n += len(g.Steps)
+func validateSteps(steps []step) error {
+	if len(steps) == 0 {
+		return errors.New("at least one step is required")
 	}
-	return n
+	var names []text
+	for i, s := range steps {
+		if strings.TrimSpace(string(s.Name)) == "" {
+			return fmt.Errorf("step %d: name is required", i+1)
+		}
+		if slices.ContainsFunc(names, s.Name.matches) {
+			return fmt.Errorf("step %q: another step of the check has the same name", s.Name)
+		}
+		names = append(names, s.Name)
+		if s.Run.empty() {
+			return fmt.Errorf("step %q: run is required", s.Name)
+		}
+	}
+	return nil
 }
 
-// selectSteps returns the steps in any of the named groups or with any of the
-// names. They stay in their groups. Groups without such a step are left out.
-func selectSteps(groups []group, groupNames, stepNames []string) ([]group, error) {
-	if len(groupNames) == 0 && len(stepNames) == 0 {
-		return groups, nil
+// selectChecks returns the named checks, and the steps with any of the step
+// names. The steps stay in their checks. Checks without such a step are left
+// out.
+func selectChecks(checks []check, checkNames, stepNames []string) ([]check, error) {
+	if len(checkNames) == 0 && len(stepNames) == 0 {
+		return checks, nil
 	}
-	foundGroups := make([]bool, len(groupNames))
+	foundChecks := make([]bool, len(checkNames))
 	foundSteps := make([]bool, len(stepNames))
 	// match marks every wanted name that equals name.
 	match := func(name text, wanted []string, found []bool) bool {
@@ -344,22 +416,22 @@ func selectSteps(groups []group, groupNames, stepNames []string) ([]group, error
 		}
 		return matched
 	}
-	var result []group
-	for _, g := range groups {
-		wholeGroup := match(g.Name, groupNames, foundGroups)
+	var result []check
+	for _, c := range checks {
+		wholeCheck := match(c.Name.text, checkNames, foundChecks)
 		var steps []step
-		for _, s := range g.Steps {
-			if match(s.Name, stepNames, foundSteps) || wholeGroup {
+		for _, s := range c.Steps {
+			if match(s.Name, stepNames, foundSteps) || wholeCheck {
 				steps = append(steps, s)
 			}
 		}
 		if len(steps) > 0 {
-			g.Steps = steps
-			result = append(result, g)
+			c.Steps = steps
+			result = append(result, c)
 		}
 	}
-	if i := slices.Index(foundGroups, false); i >= 0 {
-		return nil, fmt.Errorf("no group named %q (see ci --list)", groupNames[i])
+	if i := slices.Index(foundChecks, false); i >= 0 {
+		return nil, fmt.Errorf("no check named %q (see ci --list)", checkNames[i])
 	}
 	if i := slices.Index(foundSteps, false); i >= 0 {
 		return nil, fmt.Errorf("no step named %q (see ci --list)", stepNames[i])

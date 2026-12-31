@@ -1,11 +1,11 @@
-groups:
-  - name: Lint
+checks:
+  - name: lint
     steps:
-      - name: Vet
+      - name: vet
         run: ["go", "vet", "./..."]
 
-  - name: Test
+  - name: test
     steps:
-      - name: Tests
+      - name: unit
         run: ["go", "test", "-count=1", "./..."]
         timeout: 5m
