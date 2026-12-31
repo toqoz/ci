@@ -186,3 +186,7 @@ To run every step in this repository's own `ci.toml`:
 ```sh
 go run .
 ```
+
+## License
+
+[BSD 3-Clause](LICENSE)
