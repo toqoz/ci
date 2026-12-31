@@ -98,7 +98,7 @@ The steps share the working tree, so they must not write to the same files.
 
 `ci` holds back the output of each step and prints it as one block when the step finishes, so the output of two steps never mixes.
 The blocks appear in the order in which the steps finish. Each block goes to standard output, including what the step wrote to standard error.
-Meanwhile, a terminal shows one line with the running steps and how long each has been running. Without a terminal, `ci` prints a line when a step starts.
+Meanwhile, a terminal shows one line with the running steps and how long each has been running. If standard output is not a terminal, or if `TERM` is `dumb`, `ci` prints a line when a step starts instead.
 
 With `parallel: 1`, the output of a step appears while the step runs.
 
@@ -146,7 +146,7 @@ Failed: web tests
 Ctrl-C stops the running steps, skips the rest, and prints the summary.
 If a step does not exit within 5 seconds, `ci` kills it. A second Ctrl-C kills it immediately.
 
-If the program that reads the output exits, as in `ci | head`, `ci` stops the running steps the next time it prints something and exits with 141.
+If the program that reads the output exits, as in `ci | head`, `ci` notices the next time it prints something. In a parallel group, it stops the running steps. In a sequential group, it does not start the next step. It then exits with 141.
 
 ## Sign off a commit
 
