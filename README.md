@@ -15,7 +15,7 @@ Unlike `bin/ci`, it reads a TOML file and does not depend on a language or frame
 
 ## Install
 
-`ci` runs on macOS and Linux.
+`ci` runs on macOS and Linux and needs `git`.
 
 With Go 1.25 or later:
 
@@ -34,7 +34,7 @@ To use it in another flake, add `github:toqoz/ci` as an input and take `packages
 
 To build it from a clone instead, run `go build` in the clone. This creates an executable named `ci`.
 
-Signoff also needs `git` and an authenticated [GitHub CLI](https://cli.github.com/).
+Signoff also needs an authenticated [GitHub CLI](https://cli.github.com/).
 
 ## Configure
 
@@ -87,7 +87,7 @@ An unknown key is an error.
 ci
 ```
 
-Without `--config`, `ci` looks for `ci.toml` in the current directory and then in each parent, up to the root of the repository.
+Without `--config`, `ci` reads `ci.toml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.toml`.
 A failed step does not stop the run unless you pass `--fail-fast`.
 
 | Option | Meaning |

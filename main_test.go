@@ -50,6 +50,7 @@ func newFixture(t *testing.T, config string) *fixture {
 	f.setenv("CI_TEST_RUN_MAIN", "1")
 	f.setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	f.setenv("GIT_CONFIG_NOSYSTEM", "1")
+	f.git("init", "-q", "-b", "main")
 	f.write("ci.toml", config)
 	return f
 }
@@ -241,17 +242,24 @@ run = 'cat; echo "$(basename "$PWD") ${CI-unset}"'
 func TestFindsConfig(t *testing.T) {
 	f := newFixture(t, "[[step]]\nname = 'Where'\nrun = 'basename \"$PWD\"'\n")
 	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))
-	must(t, os.MkdirAll(filepath.Join(f.repo, "inner", ".git"), 0o755))
+	f.write("sub/ci.toml", "[[step]]\nname = 'Sub'\nrun = 'true'\n")
+	f.git("init", "-q", "inner")
 	f.write("other.toml", "[[step]]\nname = 'Other'\nrun = 'true'\n")
 
+	// The config in the root wins over the one in the current directory.
 	got := f.ciIn("sub")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, strings.Contains(got.stdout, "\nrepo\n"))
+	assert.OK(t, !strings.Contains(got.stdout, "Sub"))
 
 	// The search does not leave the repository.
 	got = f.ciIn("inner")
 	assert.OK(t, got.code == 2)
-	assert.OK(t, got.stderr == "ci: ci.toml not found\n")
+	assert.OK(t, strings.Contains(got.stderr, "inner/ci.toml: no such file"))
+
+	got = f.ciIn("..")
+	assert.OK(t, got.code == 2)
+	assert.OK(t, strings.Contains(got.stderr, "cannot find the repository root"))
 
 	got = f.ci("--config", "other.toml", "--list")
 	assert.OK(t, got.code == 0)
@@ -464,7 +472,6 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	f.setenv("STEP_B", "true")
 
 	origin := filepath.Join(bin, "origin.git")
-	f.git("init", "-q", "-b", "main")
 	f.git("init", "-q", "--bare", origin)
 	f.git("remote", "add", "origin", origin)
 	f.git("add", "ci.toml")

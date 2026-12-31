@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -90,25 +89,13 @@ func (c command) String() string {
 	return strings.TrimSpace(c.script)
 }
 
-// findConfig looks for ci.toml from the current directory up to the
-// repository root.
+// findConfig returns the path of ci.toml in the root of the git repository.
 func findConfig() (string, error) {
-	dir, err := os.Getwd()
+	root, err := output(".", "git", "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("cannot find the repository root: %w (use --config outside a repository)", err)
 	}
-	for {
-		path := filepath.Join(dir, configName)
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
-		}
-		_, err := os.Stat(filepath.Join(dir, ".git"))
-		parent := filepath.Dir(dir)
-		if err == nil || parent == dir {
-			return "", fmt.Errorf("%s not found", configName)
-		}
-		dir = parent
-	}
+	return filepath.Join(root, configName), nil
 }
 
 func loadConfig(path string) (*config, error) {
