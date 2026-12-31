@@ -134,8 +134,9 @@ func (c *config) validate() error {
 		if s.Run.empty() {
 			return fmt.Errorf("step %q: run is required", s.Name)
 		}
-		// The comparison is also false for NaN.
-		if t := s.Timeout; t != nil && !(*t > 0 && *t < math.MaxInt64/float64(time.Second)) {
+		// The comparisons are also false for NaN. A tiny value becomes 0 as a
+		// time.Duration, which would mean no limit.
+		if t := s.Timeout; t != nil && !(*t > 0 && *t < math.MaxInt64/float64(time.Second) && s.timeout() > 0) {
 			return fmt.Errorf("step %q: timeout must be a positive number of seconds", s.Name)
 		}
 		for _, other := range c.Steps[:i] {

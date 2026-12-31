@@ -417,6 +417,7 @@ func TestInvalidConfig(t *testing.T) {
 		"[[step]]\nname = 'A'\nrun = ['a',1]":          "run must be",
 		valid + "timout = 3\n":                         `unknown key "step.timout"`,
 		valid + "timeout = 0\n":                        "timeout must be",
+		valid + "timeout = 1e-10\n":                    "timeout must be",
 		valid + "timeout = inf\n":                      "timeout must be",
 		valid + "timeout = nan\n":                      "timeout must be",
 		valid + "timeout = true\n":                     "timeout",
