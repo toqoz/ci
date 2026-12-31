@@ -1,0 +1,211 @@
+package main
+
+import (
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/toqoz/gopwt/v3/assert"
+)
+
+// otherVersion returns a fixture for the same repository and state whose ci is
+// another program file.
+func (f *fixture) otherVersion() *fixture {
+	f.t.Helper()
+	exe, err := os.Executable()
+	must(f.t, err)
+	data, err := os.ReadFile(exe)
+	must(f.t, err)
+	other := *f
+	other.exe = filepath.Join(f.t.TempDir(), "ci")
+	must(f.t, os.WriteFile(other.exe, data, 0o755))
+	return &other
+}
+
+// daemonExe returns the program file of the daemon.
+func (f *fixture) daemonExe() string {
+	f.t.Helper()
+	command, err := output("/", "ps", "-ww", "-o", "command=", "-p", strconv.Itoa(f.daemonPID()))
+	must(f.t, err)
+	exe, _, _ := strings.Cut(command, " ")
+	return exe
+}
+
+func TestDaemonStartsOnDemandAndStays(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	f.setenv("SECRET", "hidden")
+	assert.OK(t, f.ci("list").code == 0)
+	pid := f.daemonPID()
+	assert.OK(t, f.daemonActive())
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	assert.OK(t, f.daemonPID() == pid)
+
+	// The environment of the shell that started it does not stay in it.
+	environment, err := output("/", "ps", "eww", "-p", strconv.Itoa(pid))
+	must(t, err)
+	assert.OK(t, !strings.Contains(environment, "SECRET"))
+
+	// It exits on a signal, and the next command starts another one.
+	must(t, syscall.Kill(pid, syscall.SIGTERM))
+	assert.OK(t, eventually(func() bool { return !f.daemonActive() }))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	assert.OK(t, f.daemonPID() != pid)
+	log, err := os.ReadFile(filepath.Join(f.store.dir, daemonLog))
+	must(t, err)
+	assert.OK(t, string(log) == "")
+}
+
+func TestDaemonExitsWithoutStateDirectory(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	assert.OK(t, f.ci("list").code == 0)
+	pid := f.daemonPID()
+	must(t, os.RemoveAll(f.store.dir))
+	assert.OK(t, gone(pid))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+}
+
+func TestClientsSurviveKilledDaemon(t *testing.T) {
+	t.Parallel()
+	f, marker := newBlockedFixture(t)
+	config, err := os.ReadFile(filepath.Join(f.repo, "ci.yaml"))
+	must(t, err)
+	f.write("ci.yaml", strings.Replace(string(config), "echo waiting", "echo waiting; echo $ID", 1))
+	f.commit()
+	f.setenv("ID", "first")
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	f.setenv("ID", "second")
+	second := f.enqueue("--no-signoff")
+	wait, _, _ := f.command(".", "wait", second)
+	must(t, wait.Start())
+	logs, stdout, stderr := f.command(".", "logs", "-f", first)
+	must(t, logs.Start())
+	time.Sleep(500 * time.Millisecond) // Let the clients connect and print.
+	f.killDaemon()
+	must(t, os.WriteFile(marker, nil, 0o644))
+
+	// The output continues where it stopped, without a repetition.
+	logs.Wait()
+	assert.OK(t, logs.ProcessState.ExitCode() == 0)
+	assert.OK(t, stdout.String() == "==> [1/1] Wait\nwaiting\nfirst\n")
+	assert.OK(t, stderr.String() == "")
+	wait.Wait()
+	assert.OK(t, wait.ProcessState.ExitCode() == 0)
+	assert.OK(t, *f.record(first).ExitCode == 137)
+}
+
+func TestNewVersionReplacesIdleDaemon(t *testing.T) {
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	pid := f.daemonPID()
+	other := f.otherVersion()
+	got := other.ci("list")
+	assert.OK(t, got.code == 0 && got.stderr == "" && strings.Count(got.stdout, "\n") == 2)
+	assert.OK(t, gone(pid))
+	exe, err := filepath.EvalSymlinks(other.exe)
+	must(t, err)
+	assert.OK(t, other.daemonExe() == exe)
+
+	// The first request can be the one that queues a run. It happens once.
+	assert.OK(t, f.enqueue("--no-signoff") == "2")
+	assert.OK(t, f.ci("wait", "2").code == 0)
+	assert.OK(t, f.daemonExe() != exe)
+	runs, err := f.store.all()
+	must(t, err)
+	assert.OK(t, len(runs) == 2)
+}
+
+func TestNewVersionWaitsForCurrentRun(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	old, oldExe := f.daemonPID(), f.daemonExe()
+	other := f.otherVersion()
+
+	// The old daemon answers, and the run goes on.
+	second := other.enqueue("--no-signoff")
+	assert.OK(t, other.ci("logs", first).stdout == "==> [1/1] Wait\nwaiting\n")
+	assert.OK(t, f.daemonPID() == old && f.record(first).State == running)
+	wait, _, _ := other.command(".", "wait", second)
+	must(t, wait.Start())
+
+	must(t, os.WriteFile(marker, nil, 0o644))
+	wait.Wait()
+	assert.OK(t, wait.ProcessState.ExitCode() == 0)
+	assert.OK(t, *f.record(first).ExitCode == 0)
+	assert.OK(t, gone(old))
+	assert.OK(t, other.daemonExe() != oldExe)
+}
+
+func TestDaemonStaysIfReplacementCannotStart(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	pid := f.daemonPID()
+	other := f.otherVersion()
+	second := other.enqueue("--no-signoff")
+	must(t, os.Remove(other.exe))
+	must(t, os.WriteFile(marker, nil, 0o644))
+	assert.OK(t, f.ci("wait", first).code == 0)
+	assert.OK(t, f.ci("wait", second).code == 0)
+	assert.OK(t, f.daemonPID() == pid)
+}
+
+func TestDaemonRejectsUnknownProtocol(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	ask := func(req request) response {
+		var conn net.Conn
+		var got response
+		assert.Require(t, eventually(func() (ok bool) {
+			var err error
+			conn, err = f.store.dial()
+			return err == nil
+		}))
+		defer conn.Close()
+		must(t, json.NewEncoder(conn).Encode(req))
+		must(t, json.NewDecoder(conn).Decode(&got))
+		return got
+	}
+	exe, version := programVersion()
+	req := request{Protocol: protocol + 1, Version: version + " new", Exe: exe, Command: "list"}
+	assert.OK(t, ask(req).Retry)
+	req.Retried = true
+	assert.OK(t, ask(req).Retry)
+	assert.OK(t, f.record(first).State == running)
+
+	// The replacement starts after the run.
+	old := f.daemonPID()
+	must(t, os.WriteFile(marker, nil, 0o644))
+	assert.OK(t, eventually(func() bool { return f.record(first).State == finished }))
+	assert.OK(t, gone(old))
+}
+
+func TestExitingDaemonQueuesNothing(t *testing.T) {
+	s := &store{dir: t.TempDir(), closed: true}
+	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
+	assert.OK(t, s.add(&runRecord{State: queued}, nil) == errClosed)
+	ids, err := s.ids()
+	must(t, err)
+	assert.OK(t, len(ids) == 0)
+}
+
+func TestQueuesOnceIfAskedAgain(t *testing.T) {
+	t.Parallel()
+	s := &store{dir: t.TempDir()}
+	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
+	for range 2 {
+		r := &runRecord{Key: "key", State: queued}
+		must(t, s.add(r, nil))
+		assert.OK(t, r.ID == 1)
+	}
+}

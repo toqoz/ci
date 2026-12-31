@@ -52,6 +52,7 @@ func (f *fixture) waitReady() {
 }
 
 func TestRunsAreSerialAndInOrder(t *testing.T) {
+	t.Parallel()
 	// Every step fails if another one is running.
 	log := filepath.Join(t.TempDir(), "log")
 	config := oneStep("Exclusive", `run: mkdir "$LOG.lock"; echo "$NAME" >> "$LOG"; sleep 0.05; echo "$PPID" >> "$LOG.pids"; rmdir "$LOG.lock"`)
@@ -77,11 +78,10 @@ func TestRunsAreSerialAndInOrder(t *testing.T) {
 }
 
 func TestNoRunIsStranded(t *testing.T) {
-	// Runs are so short that the runner often exits while others are queued.
-	// Nothing calls wait, which would start a missing runner.
-	log := filepath.Join(t.TempDir(), "log")
-	f := newFixture(t, oneStep("Exclusive", `run: mkdir "$LOG.lock"; rmdir "$LOG.lock"`))
-	f.setenv("LOG", log)
+	t.Parallel()
+	// A signal often stops the daemon while clients queue runs. Nothing calls
+	// wait, which would start a missing daemon.
+	f := newFixture(t, oneStep("Step", "run: exit"))
 	const workers, each = 4, 12
 	var group sync.WaitGroup
 	for w := range workers {
@@ -94,7 +94,23 @@ func TestNoRunIsStranded(t *testing.T) {
 			}
 		})
 	}
+	stop := make(chan struct{})
+	var killer sync.WaitGroup
+	killer.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(150 * time.Millisecond):
+				if pid := f.daemonPID(); pid > 1 && f.daemonActive() {
+					syscall.Kill(pid, syscall.SIGTERM)
+				}
+			}
+		}
+	})
 	group.Wait()
+	close(stop)
+	killer.Wait()
 	var runs []*runRecord
 	done := func() bool {
 		var err error
@@ -110,47 +126,53 @@ func TestNoRunIsStranded(t *testing.T) {
 	assert.Require(t, done())
 	assert.OK(t, len(runs) == workers*each)
 	for _, r := range runs {
-		assert.OK(t, *r.ExitCode == 0)
+		assert.OK(t, *r.ExitCode == 0 || *r.ExitCode == 143, fmt.Sprint(r.ID, r.Problems, r.Checks))
 	}
-	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
 }
 
-func TestOnlyOneRunner(t *testing.T) {
+func TestOnlyOneDaemon(t *testing.T) {
+	t.Parallel()
+	// Many clients find no daemon at the same time, and all of them start one.
 	f, marker := newBlockedFixture(t)
-	first := f.enqueue()
+	var group sync.WaitGroup
+	for range 12 {
+		group.Go(func() {
+			if got := f.ci(); got.code != 0 {
+				t.Errorf("ci: %+v", got)
+			}
+		})
+	}
+	group.Wait()
 	f.waitReady()
-	second := f.enqueue()
+	pid := f.daemonPID()
+	runs, err := f.store.all()
+	must(t, err)
+	assert.OK(t, len(runs) == 12)
+	assert.OK(t, runs[0].State == running && runs[1].State == queued)
 
-	// Another runner gives up at once and takes nothing.
-	got := f.ci(runnerCommand)
+	// Another daemon gives up at once and takes nothing.
+	got := f.ci(daemonCommand, f.store.dir, "exe", "version")
 	assert.OK(t, got == outcome{})
-	assert.OK(t, f.record(first).State == running)
-	assert.OK(t, f.record(second).State == queued)
+	assert.OK(t, f.daemonPID() == pid)
 	must(t, os.WriteFile(marker, nil, 0o644))
-	assert.OK(t, f.ci("wait", second).code == 0)
-	assert.OK(t, f.record(first).State == finished)
+	assert.OK(t, f.ci("wait", "12").code == 0)
+	assert.OK(t, f.daemonPID() == pid) // It stays when the queue is empty.
+	assert.OK(t, f.ci("list").code == 0 && f.daemonPID() == pid)
 }
 
-func TestRunnerHasOwnSession(t *testing.T) {
+func TestDaemonHasOwnSession(t *testing.T) {
+	t.Parallel()
 	f, _ := newBlockedFixture(t)
 	f.enqueue()
 	f.waitReady()
-	runner := f.runnerPID()
-	group, err := syscall.Getpgid(runner)
+	daemon := f.daemonPID()
+	group, err := syscall.Getpgid(daemon)
 	must(t, err)
-	assert.OK(t, group == runner)
-}
-
-func (f *fixture) runnerPID() int {
-	f.t.Helper()
-	data, err := os.ReadFile(filepath.Join(f.tree(), "runner"))
-	must(f.t, err)
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	must(f.t, err)
-	return pid
+	assert.OK(t, group == daemon)
 }
 
 func TestRefusesUncommittedChanges(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(*fixture){
 		"untracked": func(f *fixture) { f.write("new.txt", "") },
 		"modified":  func(f *fixture) { f.write("ci.yaml", oneStep("Other", "run: ls")) },
@@ -179,6 +201,7 @@ func TestRefusesUncommittedChanges(t *testing.T) {
 }
 
 func TestReportsInvalidRequestWhenQueueing(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, "checks: []\n")
 	got := f.ci()
 	assert.OK(t, got.code == 2)
@@ -201,6 +224,7 @@ func TestReportsInvalidRequestWhenQueueing(t *testing.T) {
 }
 
 func TestReusesWorktree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Build", "run: ls -A; echo built >> cache/log; touch leftover; echo changed > file; rm -f gone"))
 	f.write(".gitignore", "cache/\n")
 	f.write("file", "one")
@@ -235,6 +259,7 @@ func TestReusesWorktree(t *testing.T) {
 }
 
 func TestRepairsWorktree(t *testing.T) {
+	t.Parallel()
 	for name, damage := range map[string]func(*fixture){
 		"locked index": func(f *fixture) {
 			dir, err := output(f.tree(), "git", "rev-parse", "--absolute-git-dir")
@@ -264,6 +289,7 @@ func TestRunsWithoutHooksAndHookEnvironment(t *testing.T) {
 }
 
 func TestCancelQueuedRun(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	first := f.enqueue()
 	f.waitReady()
@@ -337,21 +363,23 @@ func TestCancelDuringSignoff(t *testing.T) {
 	assert.OK(t, f.request() == nil)
 }
 
-func TestSignalToRunner(t *testing.T) {
+func TestSignalToDaemon(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	first := f.enqueue()
 	f.waitReady()
 	second := f.enqueue()
-	must(t, syscall.Kill(f.runnerPID(), syscall.SIGINT))
+	must(t, syscall.Kill(f.daemonPID(), syscall.SIGINT))
 	assert.OK(t, eventually(func() bool { return f.record(first).State == finished }))
 	assert.OK(t, *f.record(first).ExitCode == 130)
 
-	// Another runner takes the rest of the queue.
+	// Another daemon takes the rest of the queue.
 	must(t, os.WriteFile(marker, nil, 0o644))
 	assert.OK(t, eventually(func() bool { return f.record(second).State == finished }))
 }
 
-func TestReplacesKilledRunner(t *testing.T) {
+func TestReplacesKilledDaemon(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	first := f.enqueue()
 	f.waitReady()
@@ -359,17 +387,18 @@ func TestReplacesKilledRunner(t *testing.T) {
 	cmd, stdout, stderr := f.command(".", "wait", first)
 	must(t, cmd.Start())
 	step := f.pid()
-	must(t, syscall.Kill(f.runnerPID(), syscall.SIGKILL))
+	must(t, syscall.Kill(f.daemonPID(), syscall.SIGKILL))
 	must(t, os.WriteFile(marker, nil, 0o644))
 	cmd.Wait()
 	assert.OK(t, cmd.ProcessState.ExitCode() == 137)
 	assert.OK(t, matches(`^  interrupted +Main .*\n  interrupted +Wait `, stdout.String()))
-	assert.OK(t, strings.HasPrefix(stderr.String(), "ci: the runner was killed"))
+	assert.OK(t, strings.HasPrefix(stderr.String(), "ci: the daemon was killed"))
 	assert.OK(t, f.ci("wait", second).code == 0)
 	assert.OK(t, gone(step))
 }
 
 func TestWait(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("A", `run: exit "$CODE"`))
 	got := f.ci("wait")
 	assert.OK(t, got.code == 2)
@@ -400,6 +429,7 @@ func TestWait(t *testing.T) {
 }
 
 func TestReportsRunThatCannotStart(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	f.enqueue()
 	f.waitReady()
@@ -416,6 +446,7 @@ func TestReportsRunThatCannotStart(t *testing.T) {
 }
 
 func TestLogsFollow(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	config, err := os.ReadFile(filepath.Join(f.repo, "ci.yaml"))
 	must(t, err)
@@ -453,6 +484,7 @@ func TestLogsFollow(t *testing.T) {
 }
 
 func TestList(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	f.setenv("HOME", filepath.Dir(f.git("rev-parse", "--show-toplevel")))
 	f.enqueue("--check", "main")
@@ -475,6 +507,7 @@ func TestList(t *testing.T) {
 }
 
 func TestRecord(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, parallelConfig(2, "A/b", "exit 3", "a:B", "true", `"..é"`, "true"))
 	f.setenv("SECRET", "hidden")
 	f.enqueue()
@@ -501,6 +534,7 @@ func TestRecord(t *testing.T) {
 }
 
 func TestPrunesOldRuns(t *testing.T) {
+	t.Parallel()
 	s := &store{dir: t.TempDir()}
 	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
 	for i := range keepRuns + 5 {
@@ -515,4 +549,13 @@ func TestPrunesOldRuns(t *testing.T) {
 	must(t, err)
 	assert.OK(t, len(ids) == keepRuns+1)
 	assert.OK(t, ids[0] == 1 && ids[1] == 6)
+}
+
+func TestRepairsIncompleteWorktree(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("A", "run: test -e ci.yaml"))
+	must(t, os.MkdirAll(f.tree(), 0o755))
+	admin := filepath.Join(f.repo, ".git", "worktrees", filepath.Base(f.tree()))
+	must(t, os.WriteFile(filepath.Join(f.tree(), ".git"), []byte("gitdir: "+admin+"\n"), 0o644))
+	assert.OK(t, f.run().code == 0)
 }

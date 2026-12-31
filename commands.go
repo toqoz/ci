@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -14,9 +16,6 @@ import (
 
 // listedRuns is the number of finished runs that ci list shows.
 const listedRuns = 20
-
-// ensureInterval is the time between two checks that a runner is active.
-const ensureInterval = 2 * time.Second
 
 // stdout writes to os.Stdout until a write fails. It keeps the error.
 type stdout struct {
@@ -32,43 +31,42 @@ func (s *stdout) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// find returns the run with the ID. If id is 0, it returns the run that was
-// queued last in any working tree of the current repository. The run is not
-// deleted as long as this process runs.
-func (s *store) find(id int) (r *runRecord, err error) {
+// find returns the run for a request: the one with the ID, or the one that was
+// queued last in any working tree of the repository. The run is not deleted
+// until the caller calls release.
+func (s *store) find(req request) (r *runRecord, err error) {
 	err = s.locked(func() error {
-		if r, err = s.lookUp(id); err != nil {
+		if r, err = s.lookUp(req); err != nil {
 			return err
 		}
-		return s.retain(r.ID)
+		if s.readers == nil {
+			s.readers = map[int]int{}
+		}
+		s.readers[r.ID]++
+		return nil
 	})
 	return r, err
 }
 
-func (s *store) lookUp(id int) (*runRecord, error) {
-	if id != 0 {
-		return s.load(id)
-	}
-	gitDir, err := commonGitDir(".")
-	if err != nil {
-		return nil, fmt.Errorf("cannot find the repository: %w (pass the ID of a run outside a repository)", err)
+func (s *store) lookUp(req request) (*runRecord, error) {
+	if req.ID != 0 {
+		return s.load(req.ID)
 	}
 	runs, err := s.all()
 	if err != nil {
 		return nil, err
 	}
-	for i := len(runs) - 1; i >= 0; i-- {
-		if runs[i].GitDir == gitDir {
-			return runs[i], nil
+	for _, r := range slices.Backward(runs) {
+		if r.GitDir == req.GitDir {
+			return r, nil
 		}
 	}
-	return nil, fmt.Errorf("no run was queued in the repository %s", gitDir)
+	return nil, fmt.Errorf("no run was queued in the repository %s", req.GitDir)
 }
 
 // follow calls f with the current state of a run until f returns true or an
-// error. It replaces a runner that was killed.
-func (s *store) follow(id int, f func(*runRecord) (bool, error)) error {
-	ensured := time.Now()
+// error, or until ctx ends.
+func (s *store) follow(ctx context.Context, id int, f func(*runRecord) (bool, error)) error {
 	for {
 		r, err := s.load(id)
 		if err != nil {
@@ -77,39 +75,29 @@ func (s *store) follow(id int, f func(*runRecord) (bool, error)) error {
 		if done, err := f(r); done || err != nil {
 			return err
 		}
-		if time.Since(ensured) >= ensureInterval {
-			if err := s.ensureRunner(); err != nil {
-				return err
-			}
-			ensured = time.Now()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
 		}
-		time.Sleep(pollInterval)
 	}
 }
 
 // wait waits for a run, prints its summary, and returns its exit code.
-func wait(s *store, id int) (int, error) {
-	r, err := s.find(id)
-	if err != nil {
-		return exitUsage, err
-	}
-	err = s.follow(r.ID, func(now *runRecord) (bool, error) {
+func (s *store) wait(ctx context.Context, r *runRecord, out reply) (int, error) {
+	err := s.follow(ctx, r.ID, func(now *runRecord) (bool, error) {
 		r = now
 		return r.State == finished, nil
 	})
 	if err != nil {
 		return exitFailed, err
 	}
-	out := &stdout{}
 	r.print(out)
 	for _, context := range r.SignedOff {
 		fmt.Fprintf(out, "Signed off %.12s as %q\n", r.Commit, context)
 	}
 	for _, problem := range r.Problems {
-		complain("%s", problem)
-	}
-	if out.err != nil {
-		return writeFailed(out.err), nil
+		out.complain("%s", problem)
 	}
 	return *r.ExitCode, nil
 }
@@ -159,11 +147,7 @@ func formatSeconds(seconds float64) string {
 
 // logs prints the logs of a run, or of one check. With follow, it waits for
 // each check to finish. The logs appear one after another, in config order.
-func logs(s *store, id int, checkName string, follow bool) (int, error) {
-	r, err := s.find(id)
-	if err != nil {
-		return exitUsage, err
-	}
+func (s *store) logs(ctx context.Context, r *runRecord, checkName string, follow bool, out reply) (int, error) {
 	var selected []int
 	for i, c := range r.Checks {
 		if checkName == "" || text(c.Name).matches(text(checkName)) {
@@ -173,11 +157,10 @@ func logs(s *store, id int, checkName string, follow bool) (int, error) {
 	if len(selected) == 0 {
 		return exitUsage, fmt.Errorf("no check named %q in run %d", checkName, r.ID)
 	}
-	out := &stdout{}
 	printed := false
 	for _, i := range selected {
 		var log *os.File
-		err := s.follow(r.ID, func(now *runRecord) (bool, error) {
+		err := s.follow(ctx, r.ID, func(now *runRecord) (bool, error) {
 			// Look at the status before reading, so that nothing is missed.
 			c := now.Checks[i]
 			done := !follow || now.State == finished || c.Status != notRun && c.Status != inProgress
@@ -194,10 +177,8 @@ func logs(s *store, id int, checkName string, follow bool) (int, error) {
 				}
 				printed = true
 			}
-			if _, err := io.Copy(out, log); err != nil && out.err == nil {
-				return false, err
-			}
-			return done || out.err != nil, nil
+			_, err := io.Copy(out, log)
+			return done, err
 		})
 		if log != nil {
 			log.Close()
@@ -205,19 +186,16 @@ func logs(s *store, id int, checkName string, follow bool) (int, error) {
 		if err != nil {
 			return exitFailed, err
 		}
-		if out.err != nil {
-			return writeFailed(out.err), nil
-		}
 	}
 	if !printed {
-		complain("run %d has no output yet, or it ended before the check started", r.ID)
+		out.complain("run %d has no output yet, or it ended before the check started", r.ID)
 	}
 	return exitOK, nil
 }
 
 // list prints the runs that have not finished and those that finished last, in
 // the order in which they were queued.
-func list(s *store) (int, error) {
+func (s *store) list(home string, out reply) (int, error) {
 	runs, err := s.all()
 	if err != nil {
 		return exitFailed, err
@@ -233,8 +211,6 @@ func list(s *store) (int, error) {
 	for _, r := range done[:max(0, len(done)-listedRuns)] {
 		hidden[r.ID] = true
 	}
-	home, _ := os.UserHomeDir()
-	out := &stdout{}
 	const format = "%-5v  %-11s  %-7s  %4s  %s\n"
 	fmt.Fprintf(out, format, "ID", "STATE", "COMMIT", "AGE", "REPOSITORY")
 	for _, r := range runs {
@@ -246,9 +222,6 @@ func list(s *store) (int, error) {
 			repo = "~/" + rest
 		}
 		fmt.Fprintf(out, format, r.ID, r.summary(), r.Commit[:7], formatAge(time.Since(r.QueuedAt)), repo)
-	}
-	if out.err != nil {
-		return writeFailed(out.err), nil
 	}
 	return exitOK, nil
 }
@@ -278,8 +251,10 @@ func formatAge(d time.Duration) string {
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
 }
 
-// cancel removes a run from the queue, or asks the runner to stop it.
-func cancel(s *store, id int) (int, error) {
+// cancel removes a run from the queue, or asks the main loop to stop it. If
+// retried is true, an earlier request may already have done so.
+func (s *store) cancel(id int, retried bool, out reply) (int, error) {
+	const canceledCode = 128 + int(syscall.SIGTERM)
 	code, message := exitUsage, ""
 	err := s.locked(func() error {
 		r, err := s.load(id)
@@ -289,6 +264,10 @@ func cancel(s *store, id int) (int, error) {
 		code = exitFailed
 		switch r.State {
 		case finished:
+			if retried && *r.ExitCode == canceledCode {
+				message = fmt.Sprintf("Canceled run %d", id)
+				return nil
+			}
 			return fmt.Errorf("run %d has already finished", id)
 		case running:
 			if r.SigningOff {
@@ -299,13 +278,11 @@ func cancel(s *store, id int) (int, error) {
 		}
 		message = fmt.Sprintf("Canceled run %d", id)
 		r.Problems = append(r.Problems, "the run was canceled before it started")
-		return s.end(r, 128+int(syscall.SIGTERM))
+		return s.end(r, canceledCode)
 	})
 	if err != nil {
 		return code, err
 	}
-	if _, err := fmt.Println(message); err != nil {
-		return writeFailed(err), nil
-	}
+	fmt.Fprintln(out, message)
 	return exitOK, nil
 }

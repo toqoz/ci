@@ -1,0 +1,378 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"time"
+)
+
+// protocol is the version of the requests and responses. Increase it if an older
+// daemon would misunderstand a client.
+const protocol = 1
+
+// daemonCommand is the argument with which ci starts itself as the daemon.
+const daemonCommand = "__daemon"
+
+// The names of the files of the daemon in the state directory.
+const (
+	socketName = "daemon.sock"
+	// lockName has the process ID of the daemon, which holds the lock until it
+	// exits.
+	lockName  = "daemon.lock"
+	daemonLog = "daemon.log"
+)
+
+// daemon runs the queue and answers the clients. There is at most one for each
+// state directory. The files there are the only state: another daemon can go on
+// with them at any time.
+type daemon struct {
+	*store
+	exe, version string
+	lock         *os.File
+	listener     net.Listener
+	// quit receives the signals to the daemon.
+	quit chan os.Signal
+	// wake receives a value when the main loop has to look at the queue or at
+	// successor.
+	wake chan struct{}
+
+	// The lock of the store protects the fields below.
+
+	// busy is false while the main loop waits for something to do.
+	busy bool
+	// successor is the program that replaces this daemon after the current run.
+	successor, successorVersion string
+}
+
+// runDaemon is the main function of the daemon. It returns at once if there is
+// another one, unless it is the successor of that one.
+func runDaemon(args []string) error {
+	if len(args) < 3 {
+		return errors.New("ci starts this command itself")
+	}
+	d := &daemon{
+		store:   &store{dir: args[0]},
+		exe:     args[1],
+		version: args[2],
+		quit:    make(chan os.Signal, 2),
+		wake:    make(chan struct{}, 1),
+		busy:    true,
+	}
+	signal.Notify(d.quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	if err := os.Chdir(d.dir); err != nil {
+		return err
+	}
+	var err error
+	for deadline := time.Now().Add(connectTimeout); ; time.Sleep(10 * time.Millisecond) {
+		if d.lock, err = lockFile(filepath.Join(d.dir, lockName)); err != nil {
+			return err
+		}
+		if d.lock != nil {
+			break
+		}
+		if len(args) == 3 || time.Now().After(deadline) {
+			return nil
+		}
+	}
+	if err := d.lock.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(d.lock, os.Getpid()); err != nil {
+		return err
+	}
+	// Only the owner of the lock uses the socket, so this one is an old one.
+	if err := os.Remove(socketName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if d.listener, err = net.Listen("unix", socketName); err != nil {
+		return err
+	}
+	go d.accept()
+	go d.watchDirectory()
+	if err := d.recover(); err != nil {
+		return err
+	}
+	return d.loop()
+}
+
+// lockFile opens and locks a file. It returns nil if another process has the
+// lock. The lock ends when the file is closed or the process exits. Programs
+// that ci starts do not inherit it.
+func lockFile(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		switch err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err {
+		case nil:
+			return file, nil
+		case syscall.EINTR:
+		case syscall.EWOULDBLOCK:
+			file.Close()
+			return nil, nil
+		default:
+			file.Close()
+			return nil, fmt.Errorf("cannot lock %s: %w", path, err)
+		}
+	}
+}
+
+// loop runs what is in the queue until the daemon has to exit.
+func (d *daemon) loop() error {
+	for {
+		if exe, version := d.replacement(); exe != "" && d.handOver(exe, version) {
+			return nil
+		}
+		select {
+		case <-d.quit:
+			return d.leave()
+		default:
+		}
+		r, err := d.next()
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			select {
+			case <-d.wake:
+			case <-d.quit:
+				return d.leave()
+			}
+			continue
+		}
+		stopped, err := d.execute(r, d.quit)
+		if err != nil {
+			return err
+		}
+		if stopped {
+			return d.leave()
+		}
+	}
+}
+
+// next marks the first queued run as running and returns it, or nil if there is
+// none.
+func (d *daemon) next() (first *runRecord, err error) {
+	err = d.locked(func() error {
+		runs, err := d.all()
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(runs, func(r *runRecord) bool { return r.State == queued })
+		if d.busy = i >= 0; !d.busy {
+			return nil
+		}
+		first = runs[i]
+		now := time.Now()
+		first.State, first.Started = running, &now
+		return d.save(first)
+	})
+	return first, err
+}
+
+func (d *daemon) wakeUp() {
+	select {
+	case d.wake <- struct{}{}:
+	default: // The main loop has not handled the last one yet.
+	}
+}
+
+// leave exits after a signal. If there are runs in the queue, another daemon
+// goes on with them.
+func (d *daemon) leave() error {
+	err := d.locked(func() error {
+		runs, err := d.all()
+		if err != nil {
+			return err
+		}
+		d.closed = !slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State == queued })
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if d.closed || !d.handOver(d.exe, d.version) {
+		d.close()
+	}
+	return nil
+}
+
+// close lets another daemon start. Requests that this one still handles cannot
+// change anything afterwards.
+func (d *daemon) close() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.listener.Close() // Deletes the socket.
+	d.lock.Close()
+}
+
+func (d *daemon) replacement() (exe, version string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	exe, version = d.successor, d.successorVersion
+	d.successor = ""
+	return exe, version
+}
+
+// handOver starts another daemon and lets it take the lock and the socket. It
+// returns false if that is not possible. Clients that lose their connection ask
+// the other daemon again.
+func (d *daemon) handOver(exe, version string) bool {
+	if err := d.startDaemon(exe, version, true); err != nil {
+		complain("%v", err)
+		return false
+	}
+	d.close()
+	return true
+}
+
+// watchDirectory stops the daemon if someone deletes the state directory.
+// Clients would start another daemon and never find this one again.
+func (d *daemon) watchDirectory() {
+	own, err := d.lock.Stat()
+	for ; err == nil; time.Sleep(time.Second) {
+		if now, err := os.Stat(filepath.Join(d.dir, lockName)); err != nil || !os.SameFile(own, now) {
+			d.quit <- syscall.SIGTERM
+			return
+		}
+	}
+}
+
+// accept answers each client in its own goroutine.
+func (d *daemon) accept() {
+	for {
+		conn, err := d.listener.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			complain("cannot accept a connection: %v", err)
+			time.Sleep(time.Second)
+			continue
+		}
+		go func() {
+			defer conn.Close()
+			d.serve(conn)
+		}()
+	}
+}
+
+// reply sends the answer to a client.
+type reply struct {
+	encoder *json.Encoder
+	stderr  bool
+}
+
+func (r reply) Write(data []byte) (int, error) {
+	part := response{Stdout: data}
+	if r.stderr {
+		part = response{Stderr: data}
+	}
+	if err := r.encoder.Encode(part); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
+
+func (r reply) complain(format string, args ...any) {
+	r.stderr = true
+	fmt.Fprintf(r, "ci: "+format+"\n", args...)
+}
+
+func (d *daemon) serve(conn net.Conn) {
+	var req request
+	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+		return
+	}
+	out := reply{encoder: json.NewEncoder(conn)}
+	if d.considerReplacement(req) {
+		out.encoder.Encode(response{Retry: true})
+		return
+	}
+	// The client sends nothing else, so reading ends when it exits.
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		io.Copy(io.Discard, conn)
+		cancel()
+	}()
+	code, err := d.answer(ctx, req, out)
+	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, errClosed) {
+		out.encoder.Encode(response{Retry: true})
+		return
+	}
+	if err != nil {
+		out.complain("%v", err)
+	}
+	out.encoder.Encode(response{Exit: &code})
+}
+
+// considerReplacement lets the program of a client replace the daemon if it is
+// another version. It returns true if the client has to try again: because the
+// replacement takes place now, or because this daemon does not understand it.
+// Otherwise the current run finishes first, and this daemon answers meanwhile.
+//
+// A client asks for a replacement only once. Otherwise, two clients that wait
+// with different versions would replace the daemon of each other forever.
+func (d *daemon) considerReplacement(req request) (retry bool) {
+	understood := req.Protocol == protocol
+	if req.Version == d.version || req.Exe == "" || req.Retried && understood {
+		return !understood
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.successor, d.successorVersion = req.Exe, req.Version
+	if d.busy {
+		return !understood
+	}
+	d.busy = true // The main loop exits, so it is too late for anything else.
+	d.wakeUp()
+	return true
+}
+
+func (d *daemon) answer(ctx context.Context, req request, out reply) (int, error) {
+	if req.Command == "run" {
+		if err := d.add(req.Run, req.Env); err != nil {
+			return exitFailed, fmt.Errorf("cannot queue the run: %w", err)
+		}
+		d.wakeUp()
+		fmt.Fprintln(out, req.Run.ID)
+		return exitOK, nil
+	}
+	if req.Command == "list" {
+		return d.list(req.Home, out)
+	}
+	if req.Command == "cancel" {
+		return d.cancel(req.ID, req.Retried, out)
+	}
+	r, err := d.find(req)
+	if err != nil {
+		return exitUsage, err
+	}
+	defer d.release(r.ID)
+	// If the client has to ask again, it must get the same run.
+	if err := out.encoder.Encode(response{ID: r.ID}); err != nil {
+		return exitFailed, err
+	}
+	switch req.Command {
+	case "wait":
+		return d.wait(ctx, r, out)
+	case "logs":
+		return d.logs(ctx, r, req.Check, req.Follow, out)
+	}
+	return exitUsage, fmt.Errorf("unknown command %q", req.Command)
+}

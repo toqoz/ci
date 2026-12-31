@@ -26,7 +26,7 @@ type activeCheck struct {
 // job is a running step.
 type job struct {
 	*process
-	// signals passes on the signals that the runner receives.
+	// signals passes on the signals that the daemon receives.
 	signals chan os.Signal
 	result  result
 }
@@ -161,7 +161,7 @@ func (r *runner) startJob(a *activeCheck, events chan<- event) {
 		j.process = &process{step: s, started: time.Now(), err: a.logErr}
 	} else {
 		fmt.Fprint(a.log, a.header(a.next))
-		j.process = startStep(s, r.dir, a.log, r.store)
+		j.process = startStep(s, r.dir, r.env, a.log, r.store)
 	}
 	if j.err != nil {
 		// Report this before another check can start.

@@ -6,11 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
-	"syscall"
+	"sync"
 	"time"
 )
 
@@ -23,7 +22,7 @@ const (
 	// envName holds the environment of the shell that queued the run. It can
 	// contain secrets, so it is deleted when the run finishes.
 	envName = "env.json"
-	// cancelName exists once someone asked the runner to stop the run.
+	// cancelName exists once someone asked the daemon to stop the run.
 	cancelName = "cancel"
 )
 
@@ -35,10 +34,12 @@ const (
 	finished runState = "finished"
 )
 
-// runRecord is a run as run.json stores it. While the run is queued, a process
-// needs the queue lock to change the file. Afterwards only the runner writes it.
+// runRecord is a run as run.json stores it.
 type runRecord struct {
 	ID int `json:"id"`
+	// Key is a random value from the client. If a client has to ask again, the
+	// daemon recognizes the run.
+	Key string `json:"key,omitempty"`
 	// Repo is the root of the working tree in which the run was queued.
 	Repo string `json:"repo"`
 	// GitDir is the git directory that all working trees of the repository share.
@@ -61,7 +62,7 @@ type runRecord struct {
 	Seconds  float64 `json:"seconds"`
 	// Checks has every selected check and step from the start.
 	Checks []checkRecord `json:"checks"`
-	// SigningOff is true once the runner sets statuses. Then it is too late to
+	// SigningOff is true once the daemon sets statuses. Then it is too late to
 	// cancel the run.
 	SigningOff bool `json:"signing_off,omitempty"`
 	// SignedOff has the names of the commit statuses that were set.
@@ -90,7 +91,7 @@ type stepRecord struct {
 }
 
 // finish sets the final state. Steps that are still marked as running lost
-// their runner.
+// their daemon.
 func (r *runRecord) finish(code int) {
 	now := time.Now()
 	r.State, r.Finished, r.ExitCode = finished, &now, &code
@@ -107,11 +108,16 @@ func (r *runRecord) finish(code int) {
 	}
 }
 
-// store is the state directory, which all repositories of the user share.
+// store is the state directory, which all repositories of the user share. Only the
+// daemon changes the files in it.
 type store struct {
 	dir string
-	// retained has the locks from retain.
-	retained []*os.File
+	mu  sync.Mutex
+	// readers has the number of clients that read each run.
+	readers map[int]int
+	// closed is true once this daemon must not change anything anymore, because
+	// another one can start.
+	closed bool
 }
 
 func openStore() (*store, error) {
@@ -136,56 +142,19 @@ func (s *store) runDir(id int) string {
 	return filepath.Join(s.dir, "runs", strconv.Itoa(id))
 }
 
-// flock opens a lock file and locks it. The lock ends when the file is closed or
-// the process exits. Programs that ci starts do not inherit it. If wait is false
-// and another process has the lock, flock returns nil.
-func (s *store) flock(name string, wait bool) (*os.File, error) {
-	file, err := os.OpenFile(filepath.Join(s.dir, name), os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	how := syscall.LOCK_EX
-	if !wait {
-		how |= syscall.LOCK_NB
-	}
-	if locked, err := lockFile(file, how); !locked {
-		file.Close()
-		return nil, err
-	}
-	return file, nil
-}
+// errClosed means that the client has to ask another daemon.
+var errClosed = errors.New("the daemon is exiting")
 
-// lockFile calls flock. It returns false without an error if another process has
-// the lock and how has LOCK_NB.
-func lockFile(file *os.File, how int) (bool, error) {
-	for {
-		switch err := syscall.Flock(int(file.Fd()), how); err {
-		case nil:
-			return true, nil
-		case syscall.EINTR:
-		case syscall.EWOULDBLOCK:
-			return false, nil
-		default:
-			return false, fmt.Errorf("cannot lock %s: %w", file.Name(), err)
-		}
-	}
-}
-
-// locked calls f with the queue lock. The lock protects queued runs and every
-// attempt to take or release the runner lock. Hold it only for a short time.
+// locked calls f with the lock of the store, or returns errClosed. It protects every change of the
+// files in runs, except that only the main loop changes the running run. Hold it
+// only for a short time.
 func (s *store) locked(f func() error) error {
-	lock, err := s.flock("queue.lock", true)
-	if err != nil {
-		return err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errClosed
 	}
-	defer lock.Close()
 	return f()
-}
-
-// lockRunner takes the lock that the only runner holds until it exits. It
-// returns nil if there already is a runner. Call it with the queue lock.
-func (s *store) lockRunner() (*os.File, error) {
-	return s.flock("runner.lock", false)
 }
 
 // ids returns the IDs of all runs in the order in which they were queued.
@@ -258,6 +227,16 @@ func (s *store) add(r *runRecord, env []string) error {
 		if err != nil {
 			return err
 		}
+		runs, err := s.all()
+		if err != nil {
+			return err
+		}
+		for _, known := range runs {
+			if r.Key != "" && known.Key == r.Key {
+				r.ID = known.ID
+				return nil
+			}
+		}
 		r.ID = 1
 		if len(ids) > 0 {
 			r.ID = ids[len(ids)-1] + 1 // prune never removes the highest one.
@@ -279,7 +258,7 @@ func (s *store) add(r *runRecord, env []string) error {
 }
 
 // end stores the final state of a run and deletes old runs. Call it with the
-// queue lock.
+// lock.
 func (s *store) end(r *runRecord, code int) error {
 	for _, name := range []string{envName, cancelName} {
 		// The environment can contain secrets, so do not hide a failure.
@@ -294,20 +273,14 @@ func (s *store) end(r *runRecord, code int) error {
 	return s.prune()
 }
 
-// retain keeps prune from deleting a run until this process exits. Call it with
-// the queue lock.
-func (s *store) retain(id int) error {
-	dir, err := os.Open(s.runDir(id))
-	if err != nil {
-		return err
-	}
-	// Without a reference, the garbage collector would close the file.
-	s.retained = append(s.retained, dir)
-	_, err = lockFile(dir, syscall.LOCK_SH)
-	return err
+// release ends the effect of find.
+func (s *store) release(id int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readers[id]--
 }
 
-// prune deletes the runs that finished first, except those that a command still
+// prune deletes the runs that finished first, except those that a client still
 // reads. Another call deletes these later.
 func (s *store) prune() error {
 	runs, err := s.all()
@@ -318,10 +291,10 @@ func (s *store) prune() error {
 	runs = slices.DeleteFunc(runs, func(r *runRecord) bool { return r.State != finished })
 	sortByFinish(runs)
 	for _, r := range runs[:max(0, len(runs)-keepRuns)] {
-		if r.ID == highest || len(r.Groups) > 0 {
+		if r.ID == highest || len(r.Groups) > 0 || s.readers[r.ID] > 0 {
 			continue
 		}
-		if err := s.remove(r.ID); err != nil {
+		if err := os.RemoveAll(s.runDir(r.ID)); err != nil {
 			return err
 		}
 	}
@@ -333,71 +306,8 @@ func sortByFinish(runs []*runRecord) {
 	slices.SortStableFunc(runs, func(a, b *runRecord) int { return a.Finished.Compare(*b.Finished) })
 }
 
-// remove deletes a run, unless a command has retained it.
-func (s *store) remove(id int) error {
-	dir, err := os.Open(s.runDir(id))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if locked, err := lockFile(dir, syscall.LOCK_EX|syscall.LOCK_NB); !locked {
-		return err
-	}
-	return os.RemoveAll(s.runDir(id))
-}
-
 // canceled reports whether someone asked to stop the run.
 func (s *store) canceled(id int) bool {
 	_, err := os.Stat(filepath.Join(s.runDir(id), cancelName))
 	return err == nil
-}
-
-// ensureRunner starts a runner if a run has not finished and no runner is
-// active. A runner that is about to exit needs the queue lock to do so. It
-// therefore either sees every run that was added before this call, or has
-// already released the runner lock. If a signal stops it, it starts another one
-// for the runs that are left.
-func (s *store) ensureRunner() error {
-	return s.locked(func() error {
-		runs, err := s.all()
-		if err != nil {
-			return err
-		}
-		if !slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State != finished }) {
-			return nil
-		}
-		lock, err := s.lockRunner()
-		if err != nil || lock == nil {
-			return err
-		}
-		lock.Close()
-		return s.startRunner()
-	})
-}
-
-// startRunner starts this program again as a runner that outlives the terminal.
-// Two of them can start at the same time, but the second one exits at once.
-func (s *store) startRunner() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("cannot start the runner: %w", err)
-	}
-	// The runner writes here only if it cannot store a problem in the run.
-	log, err := os.OpenFile(filepath.Join(s.dir, "runner.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
-	if err != nil {
-		return fmt.Errorf("cannot start the runner: %w", err)
-	}
-	defer log.Close()
-	cmd := exec.Command(exe, runnerCommand)
-	cmd.Dir = s.dir
-	cmd.Stdout = log
-	cmd.Stderr = log
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("cannot start the runner: %w", err)
-	}
-	// Nobody waits for the runner, except that a long ci wait should not keep
-	// a zombie.
-	go cmd.Wait()
-	return nil
 }

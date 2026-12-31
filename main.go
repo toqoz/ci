@@ -1,5 +1,5 @@
-// Command ci queues the checks in ci.yaml for the current commit, runs one queue
-// per machine in the background, and signs off the commit.
+// Command ci queues the checks in ci.yaml for the current commit. A daemon, which
+// ci starts itself, runs one queue per machine and signs off the commits.
 package main
 
 import (
@@ -109,12 +109,8 @@ func run(args []string) int {
 	// inherit that.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 
-	if len(args) > 0 && args[0] == runnerCommand {
-		s, err := openStore()
-		if err == nil {
-			err = runQueue(s)
-		}
-		if err != nil {
+	if len(args) > 0 && args[0] == daemonCommand {
+		if err := runDaemon(args[1:]); err != nil {
 			complain("%v", err)
 			return exitFailed
 		}
@@ -178,17 +174,7 @@ func dispatch(args []string) (int, error) {
 	if err != nil {
 		return exitFailed, err
 	}
-	if err := s.add(r, env); err != nil {
-		return exitFailed, fmt.Errorf("cannot queue the run: %w", err)
-	}
-	_, writeErr := fmt.Println(r.ID)
-	if err := s.ensureRunner(); err != nil {
-		return exitFailed, fmt.Errorf("run %d is in the queue, but: %w", r.ID, err)
-	}
-	if writeErr != nil {
-		return writeFailed(writeErr), nil
-	}
-	return exitOK, nil
+	return s.ask(request{Command: "run", Run: r, Env: env})
 }
 
 func seeHelp(err error) error {
@@ -230,29 +216,21 @@ func runSubcommand(name string, args []string) (int, error) {
 		return exitUsage, seeHelp(errors.New("cancel needs the ID of a run"))
 	}
 
+	req := request{Command: name, ID: id, Check: check, Follow: follow}
+	switch {
+	case name == "list":
+		req.Home, _ = os.UserHomeDir()
+	case id == 0:
+		var err error
+		if req.GitDir, err = clientTools().commonGitDir("."); err != nil {
+			return exitUsage, fmt.Errorf("cannot find the repository: %w (pass the ID of a run outside a repository)", err)
+		}
+	}
 	s, err := openStore()
 	if err != nil {
 		return exitFailed, err
 	}
-	if name == "cancel" {
-		// Do this first, so that a new runner does not start the run.
-		if code, err := cancel(s, id); code != exitOK || err != nil {
-			return code, err
-		}
-	}
-	// A restart of the machine leaves runs in the queue without a runner.
-	if err := s.ensureRunner(); err != nil {
-		return exitFailed, err
-	}
-	switch name {
-	case "wait":
-		return wait(s, id)
-	case "logs":
-		return logs(s, id, check, follow)
-	case "list":
-		return list(s)
-	}
-	return exitOK, nil
+	return s.ask(req)
 }
 
 func printChecks(checks []check) error {

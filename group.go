@@ -13,7 +13,7 @@ import (
 )
 
 // processGroup is the group in which a command runs. run.json lists the groups
-// that may still exist, so that another runner can stop them.
+// that may still exist, so that another daemon can stop them.
 //
 // The first process of a group is its guard, which only waits. ci stores the
 // group before the command joins it, so there is never a command that nobody
@@ -26,7 +26,7 @@ type processGroup struct {
 	// Start is the exact time at which the guard started, as the system has it.
 	// No other process has the same ID and time.
 	Start string `json:"start"`
-	// Session is the session of the runner. A process cannot leave it without
+	// Session is the session of the daemon. A process cannot leave it without
 	// leaving the group as well.
 	Session int `json:"session"`
 }
@@ -39,7 +39,7 @@ type groupMember struct {
 	zombie bool
 }
 
-// guardScript ignores the signals that stop a step. It exits if the runner is
+// guardScript ignores the signals that stop a step. It exits if the daemon is
 // killed before it has stored the group. Afterwards it waits until it is
 // killed: it reads from a pipe whose other end only the guard itself has.
 const guardScript = `trap '' HUP INT QUIT PIPE ALRM TERM USR1 USR2; echo; read -r x || exit; read -r x <&3`

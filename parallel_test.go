@@ -34,6 +34,7 @@ func groupedCheck(name, body string) string {
 }
 
 func TestChecksWithoutGroupRunConcurrently(t *testing.T) {
+	t.Parallel()
 	// Every check waits for all of the others. The one in the group does not
 	// take a slot from them.
 	f := newFixture(t, `
@@ -49,6 +50,7 @@ checks:
 }
 
 func TestFullGroupDoesNotHoldBackOthers(t *testing.T) {
+	t.Parallel()
 	// B has to wait for A, which has to wait for C and D.
 	f := newFixture(t, parallelConfig(1, "A", "wait_for c d; test ! -e b", "B", "touch b")+`
   - {name: C, steps: [{name: s, run: touch c}]}
@@ -62,6 +64,7 @@ func TestFullGroupDoesNotHoldBackOthers(t *testing.T) {
 }
 
 func TestParallelLimit(t *testing.T) {
+	t.Parallel()
 	// Each step records how many steps are running, itself included.
 	const script = `mkdir "run.$$"; ls -d run.* | wc -l >> counts; sleep 0.3; ls -d run.* | wc -l >> counts; rmdir "run.$$"`
 	for limit, want := range map[int]string{1: "1", 2: "2", 3: "3"} {
@@ -82,6 +85,7 @@ func TestParallelLimit(t *testing.T) {
 }
 
 func TestChecksStartInOrder(t *testing.T) {
+	t.Parallel()
 	// B frees a slot, and C has to take it before D.
 	f := newFixture(t, parallelConfig(2,
 		"A", "wait_for d", "B", "true", "C", "test ! -e d", "D", "touch d"))
@@ -90,6 +94,7 @@ func TestChecksStartInOrder(t *testing.T) {
 }
 
 func TestParallelStepDoesNotWaitForBackgroundProcess(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, parallelConfig(2, "A", "sleep 60 & echo $! > pid; echo done", "B", "true"))
 	started := time.Now()
 	got := f.run()
@@ -100,6 +105,7 @@ func TestParallelStepDoesNotWaitForBackgroundProcess(t *testing.T) {
 }
 
 func TestParallelContinuesAfterFailure(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, parallelConfig(2, "Bad", "exit 7", "Good", "true", "Later", "echo reached"))
 	got := f.run()
 	assert.OK(t, got.code == 1)
@@ -108,6 +114,7 @@ func TestParallelContinuesAfterFailure(t *testing.T) {
 }
 
 func TestParallelFailFast(t *testing.T) {
+	t.Parallel()
 	const slow = "trap 'echo cleaned up; exit 1' TERM; sleep 60 & echo $! > pid; touch ready; wait"
 	for name, bad := range map[string]string{
 		"exit":    "run: |\n          " + waitFor + "wait_for ready; exit 7",
@@ -134,6 +141,7 @@ func TestParallelFailFast(t *testing.T) {
 }
 
 func TestParallelFailFastWhenStepCannotStart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, parallelConfig(3, "Slow", "sleep 60")+
 		groupedCheck("Bad", "run: [ci-test-no-such-command]")+
 		groupedCheck("Later", "run: touch reached"))
@@ -146,6 +154,7 @@ func TestParallelFailFastWhenStepCannotStart(t *testing.T) {
 }
 
 func TestParallelTimeout(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Slow
@@ -173,6 +182,7 @@ checks:
 }
 
 func TestSelectInParallel(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, parallelConfig(2, "A", "touch a", "B", "touch b", "C", "touch c"))
 	got := f.run("--check", "a", "--check", "C")
 	assert.OK(t, got.code == 0)
@@ -181,6 +191,7 @@ func TestSelectInParallel(t *testing.T) {
 }
 
 func TestParallelFailFastStopsOthersWhenTimeoutFires(t *testing.T) {
+	t.Parallel()
 	// Stubborn needs the whole grace period to stop after its timeout.
 	f := newFixture(t, `
 groups:
@@ -201,6 +212,7 @@ checks:
 }
 
 func TestStepsDoNotIgnoreSIGPIPE(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"--check", "Pipe"}, nil} {
 		f := newFixture(t, parallelConfig(2, "Pipe", "kill -PIPE $$; echo reached", "Other", "true"))
 		got := f.run(args...)
@@ -242,6 +254,7 @@ func TestBrokenStdoutFailsListAndHelp(t *testing.T) {
 }
 
 func TestEachCheckHasItsOwnLog(t *testing.T) {
+	t.Parallel()
 	// The steps take turns, so their writes are interleaved in time.
 	f := newFixture(t, parallelConfig(2,
 		"A", "echo a1; touch 1; wait_for 2; echo a2 >&2; touch 3; wait_for 4; printf a3",

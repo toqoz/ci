@@ -20,7 +20,8 @@ import (
 
 // TestMain lets the tests run this binary as ci.
 func TestMain(m *testing.M) {
-	if os.Getenv("CI_TEST_RUN_MAIN") != "" {
+	// A daemon starts without environment variables.
+	if os.Getenv("CI_TEST_RUN_MAIN") != "" || len(os.Args) > 1 && os.Args[1] == daemonCommand {
 		main()
 	}
 	os.Exit(m.Run())
@@ -30,6 +31,8 @@ type fixture struct {
 	t    *testing.T
 	repo string
 	env  []string
+	// exe is the program to run as ci. The default is this one.
+	exe string
 	// store is the state directory of the test.
 	store *store
 }
@@ -63,35 +66,58 @@ func newFixture(t *testing.T, config string) *fixture {
 }
 
 // useState sets the state directory. At the end of the test, it stops the
-// runner, which would otherwise use a deleted directory.
+// daemon.
 func (f *fixture) useState(dir string) {
 	f.setenv("XDG_STATE_HOME", dir)
 	f.store = &store{dir: filepath.Join(dir, "ci")}
 	f.t.Cleanup(func() {
-		if _, err := os.Stat(f.store.dir); err != nil {
-			return // No run was queued.
-		}
-		runs, err := f.store.all()
-		must(f.t, err)
+		// Without the queue, a signal does not make it start another one.
+		runs, _ := f.store.all()
 		for _, r := range slices.Backward(runs) {
-			if r.State != finished {
+			if r.State == queued {
 				f.ci("cancel", strconv.Itoa(r.ID))
 			}
 		}
-		assert.OK(f.t, eventually(func() bool { return !f.runnerActive() }))
+		assert.OK(f.t, eventually(func() bool {
+			if f.daemonActive() {
+				syscall.Kill(f.daemonPID(), syscall.SIGTERM)
+			}
+			return !f.daemonActive()
+		}))
 	})
 }
 
-func (f *fixture) runnerActive() bool {
+func (f *fixture) daemonActive() bool {
+	if _, err := os.Stat(filepath.Join(f.store.dir, lockName)); err != nil {
+		return false
+	}
+	lock, err := lockFile(filepath.Join(f.store.dir, lockName))
+	must(f.t, err)
+	if lock == nil {
+		return true
+	}
+	lock.Close()
+	return false
+}
+
+// daemonPID returns the process ID of the daemon, or 0 while it starts.
+func (f *fixture) daemonPID() int {
+	data, _ := os.ReadFile(filepath.Join(f.store.dir, lockName))
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	return pid
+}
+
+// killDaemon kills the daemon without a chance to clean up.
+func (f *fixture) killDaemon() {
 	f.t.Helper()
-	active := false
-	must(f.t, f.store.locked(func() error {
-		lock, err := f.store.lockRunner()
-		active = lock == nil
-		lock.Close()
-		return err
-	}))
-	return active
+	pid := f.daemonPID()
+	assert.Require(f.t, pid > 1)
+	must(f.t, syscall.Kill(pid, syscall.SIGKILL))
+	assert.Require(f.t, eventually(func() bool { return !f.daemonActive() }))
+}
+
+func output(dir, name string, args ...string) (string, error) {
+	return clientTools().text(dir, name, args...)
 }
 
 // commit commits everything in the working tree.
@@ -104,7 +130,7 @@ func (f *fixture) commit() {
 // tree returns the managed working tree of the repository.
 func (f *fixture) tree() string {
 	f.t.Helper()
-	gitDir, err := commonGitDir(f.repo)
+	gitDir, err := clientTools().commonGitDir(f.repo)
 	must(f.t, err)
 	return f.store.worktreePath(gitDir)
 }
@@ -174,8 +200,12 @@ func (f *fixture) write(name, content string) {
 
 func (f *fixture) command(dir string, args ...string) (*exec.Cmd, *bytes.Buffer, *bytes.Buffer) {
 	f.t.Helper()
-	exe, err := os.Executable()
-	must(f.t, err)
+	exe := f.exe
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		must(f.t, err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Join(f.repo, dir)
@@ -227,7 +257,8 @@ func (f *fixture) pid() int {
 }
 
 func eventually(condition func() bool) bool {
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+	// This is long, because the tests run in parallel.
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
 		if condition() {
 			return true
 		}
@@ -245,6 +276,7 @@ func matches(pattern, text string) bool {
 }
 
 func TestRunsStepsInOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -264,6 +296,7 @@ checks:
 }
 
 func TestContinuesAfterFailure(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -284,6 +317,7 @@ checks:
 }
 
 func TestFailFast(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -300,6 +334,7 @@ checks:
 }
 
 func TestScriptStopsAtFirstFailingLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Script", "run: |\n  false\n  echo reached"))
 	got := f.run()
 	assert.OK(t, got.code == 1)
@@ -307,6 +342,7 @@ func TestScriptStopsAtFirstFailingLine(t *testing.T) {
 }
 
 func TestStepThatCannotStartFails(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -325,6 +361,7 @@ checks:
 }
 
 func TestCwdEnvAndStdin(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -405,6 +442,7 @@ func TestStepPathsFollowSymlinks(t *testing.T) {
 }
 
 func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Neighbor", "run: 'true'"))
 	for _, name := range []string{"repo ", "repo\n"} {
 		f.git("init", "-q", "../"+name)
@@ -416,6 +454,7 @@ func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
 }
 
 func TestTimeoutStopsProcessGroup(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -438,6 +477,7 @@ checks:
 }
 
 func TestTimeoutKillsStepThatIgnoresSIGTERM(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -454,6 +494,7 @@ checks:
 }
 
 func TestSelect(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 groups:
   slow: {concurrency: 1}
@@ -522,6 +563,7 @@ checks:
 }
 
 func TestInvalidCommandLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("A", "run: 'true'"))
 	for _, args := range [][]string{{"--unknown"}, {"--group", "A"}, {"A"}, {"--step"}} {
 		got := f.run(args...)
@@ -532,6 +574,7 @@ func TestInvalidCommandLine(t *testing.T) {
 }
 
 func TestInvalidConfig(t *testing.T) {
+	t.Parallel()
 	const (
 		check   = "checks:\n  - name: G\n"
 		valid   = check + "    steps:\n      - name: A\n        run: ls\n"
@@ -652,6 +695,7 @@ func TestInvalidConfig(t *testing.T) {
 }
 
 func TestDuplicateNamesMatchLikeFilters(t *testing.T) {
+	t.Parallel()
 	// These are forms of the same letter, but their lower case differs.
 	const a, b = "Σ", "ς"
 	f := newFixture(t, oneStep(a, "run: ls"))
@@ -672,6 +716,7 @@ func TestDuplicateNamesMatchLikeFilters(t *testing.T) {
 }
 
 func TestDecodesConfig(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "ci.yaml")
 	must(t, os.WriteFile(path, []byte(`
 checks:
@@ -1049,6 +1094,7 @@ func TestSignoffIgnoresChangesInOwnWorktree(t *testing.T) {
 }
 
 func TestFindsConfig(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Where", `run: pwd -P`))
 	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))
 	f.write("sub/ci.yaml", oneStep("Sub", "run: pwd -P"))

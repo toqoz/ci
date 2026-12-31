@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,53 +8,20 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
-	"syscall"
-	"time"
 )
-
-// output runs a command and returns its stdout without the final newline.
-// Other whitespace stays, because it can be part of a path. The error contains
-// what the command wrote to stderr.
-func output(dir, name string, args ...string) (string, error) {
-	out, err := rawOutput(context.Background(), dir, nil, name, args...)
-	return strings.TrimSuffix(string(out), "\n"), err
-}
-
-// rawOutput is output, but returns every byte. It kills the command when ctx
-// ends. If env is nil, the command has the environment of ci.
-func rawOutput(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = dir
-	cmd.Env = env
-	cmd.WaitDelay = time.Second // Its child processes can keep the output open.
-	out, err := cmd.Output()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%s: %w", name, context.Cause(ctx))
-		}
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			return nil, commandError(name, err, string(exit.Stderr))
-		}
-		return nil, err
-	}
-	return out, nil
-}
 
 // commonGitDir returns the git directory that all working trees of a repository
 // share.
-func commonGitDir(dir string) (string, error) {
-	return output(dir, "git", "rev-parse", "--path-format=absolute", "--git-common-dir")
+func (t tools) commonGitDir(dir string) (string, error) {
+	return t.text(dir, "git", "rev-parse", "--path-format=absolute", "--git-common-dir")
 }
 
 // isDirty reports whether a working tree has uncommitted or untracked changes.
 // Ignored files do not count.
-func isDirty(dir string) (bool, error) {
-	changes, err := output(dir, "git", "status", "--porcelain",
+func (t tools) isDirty(dir string) (bool, error) {
+	changes, err := t.text(dir, "git", "status", "--porcelain",
 		"--untracked-files=normal", "--ignore-submodules=none")
 	return changes != "", err
 }
@@ -72,24 +38,25 @@ func (s *store) worktreePath(gitDir string) string {
 
 // checkout puts the managed working tree of a repository and its submodules at a
 // commit and returns its path. It keeps ignored files, such as build caches. Only
-// the runner calls it, so nothing else uses the working tree meanwhile. store
-// stores the process group of each command that changes the working tree.
-func (s *store) checkout(ctx context.Context, gitDir, commit string, store func(processGroup) error) (string, error) {
-	if _, err := output(gitDir, "git", "cat-file", "-e", commit+"^{commit}"); err != nil {
+// the main loop of the daemon calls it, so nothing else uses the working tree
+// meanwhile.
+func (s *store) checkout(t tools, gitDir, commit string) (string, error) {
+	if _, err := t.text(gitDir, "git", "cat-file", "-e", commit+"^{commit}"); err != nil {
 		return "", err
 	}
 	path := s.worktreePath(gitDir)
-	exists, err := checkOwnWorktree(path, gitDir)
+	exists, err := t.checkOwnWorktree(path, gitDir)
 	if err != nil {
 		return "", err
 	}
 	// The hooks of the user are not meant for this working tree.
 	git := func(dir string, args ...string) error {
-		return runGroup(ctx, store, dir, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
+		_, err := t.text(dir, "git", append([]string{"-c", "core.hooksPath=" + os.DevNull}, args...)...)
+		return err
 	}
 	var nested []nestedRepository
 	if exists {
-		admin, err := output(path, "git", "rev-parse", "--absolute-git-dir")
+		admin, err := t.text(path, "git", "rev-parse", "--absolute-git-dir")
 		if err != nil {
 			return "", err
 		}
@@ -101,7 +68,7 @@ func (s *store) checkout(ctx context.Context, gitDir, commit string, store func(
 		}
 	}
 	update := func() error {
-		if err := checkBeforeCheckout(path, commit, nested); err != nil {
+		if err := t.checkBeforeCheckout(path, commit, nested); err != nil {
 			return err
 		}
 		// The steps of the last run may have changed files.
@@ -109,51 +76,57 @@ func (s *store) checkout(ctx context.Context, gitDir, commit string, store func(
 			return err
 		}
 		// The commit can have other rules for ignored files.
-		if err := checkBeforeClean(path, nested); err != nil {
+		if err := t.checkBeforeClean(path, nested); err != nil {
 			return err
 		}
 		return git(path, "clean", "--quiet", "-ffd")
 	}
-	if exists {
-		err = update()
-	}
-	if errors.As(err, new(foreignError)) {
-		return "", err
-	}
-	if !exists || err != nil {
-		if err := context.Cause(ctx); err != nil {
-			return "", err
-		}
-		if exists {
-			if repo := foreign(nested); repo != "" {
-				return "", foreignError{repo}
-			}
-			// It is broken. Move it first. If ci is killed meanwhile, a part of
-			// it would not look like a working tree of ci anymore.
-			trash, err := os.MkdirTemp(filepath.Dir(path), "deleted-")
-			if err != nil {
-				return "", err
-			}
-			if err := os.Rename(path, filepath.Join(trash, "tree")); err != nil {
-				return "", err
-			}
-			if err := os.RemoveAll(trash); err != nil {
-				return "", err
-			}
-		}
+	create := func() error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return "", err
+			return err
 		}
 		// git stores the reason of the lock before anything else, so even an
 		// incomplete working tree has it. The second --force replaces a locked
-		// registration that is left in the repository.
+		// registration that is left in the repository. The files come later: if
+		// a signal stopped git while it writes them, some could stay in a
+		// directory that ci does not recognize anymore.
 		reason := "managed by ci, " + rand.Text()
 		if err := os.WriteFile(path+ownerSuffix, []byte(reason), 0o600); err != nil {
+			return err
+		}
+		return git(gitDir, "worktree", "add", "--quiet", "--no-checkout", "--force", "--force", "--lock", "--reason", reason, "--detach", path, commit)
+	}
+	if !exists {
+		if err := create(); err != nil {
 			return "", err
 		}
-		if err := git(gitDir, "worktree", "add", "--quiet", "--force", "--force", "--lock", "--reason", reason, "--detach", path, commit); err != nil {
+	}
+	err = update()
+	if exists && err != nil && context.Cause(t.ctx) == nil && !errors.As(err, new(foreignError)) {
+		// It is broken. Move it first. If ci is killed meanwhile, a part of it
+		// would not look like a working tree of ci anymore.
+		if repo := foreign(nested); repo != "" {
+			return "", foreignError{repo}
+		}
+		trash, err := os.MkdirTemp(filepath.Dir(path), "deleted-")
+		if err != nil {
 			return "", err
 		}
+		if err := os.Rename(path, filepath.Join(trash, "tree")); err != nil {
+			return "", err
+		}
+		if err := os.RemoveAll(trash); err != nil {
+			return "", err
+		}
+		nested = nil
+		if err := create(); err != nil {
+			return "", err
+		}
+		if err := update(); err != nil {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
 	}
 
 	if _, err := os.Lstat(filepath.Join(path, ".gitmodules")); errors.Is(err, fs.ErrNotExist) {
@@ -167,7 +140,7 @@ func (s *store) checkout(ctx context.Context, gitDir, commit string, store func(
 	if err := git(path, "submodule", "--quiet", "update", "--init", "--recursive", "--force", "--checkout"); err != nil {
 		return "", fmt.Errorf("cannot update the submodules: %w", err)
 	}
-	if err := checkBeforeClean(path, nested); err != nil {
+	if err := t.checkBeforeClean(path, nested); err != nil {
 		return "", err
 	}
 	if err := git(path, "submodule", "--quiet", "foreach", "--recursive", "git clean --quiet -ffd"); err != nil {
@@ -194,45 +167,6 @@ func removeLocks(admin string) error {
 	})
 }
 
-// runGroup runs a command in its own process group. When ctx ends, it stops the
-// whole group. What does not stop in time stays in the stored group.
-func runGroup(ctx context.Context, store func(processGroup) error, dir, name string, args ...string) error {
-	group, err := startGroup(store)
-	if err != nil {
-		return err
-	}
-	defer group.release()
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = dir
-	cmd.Stderr = &stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: group.ID}
-	// git deletes its lock files and incomplete clones on SIGTERM.
-	cmd.Cancel = func() error {
-		group.signal(syscall.SIGTERM)
-		return nil
-	}
-	cmd.WaitDelay = stopGrace
-	err = cmd.Run()
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	return commandError(name, err, stderr.String())
-}
-
-// commandError returns what a command wrote to stderr as the error, if it wrote
-// anything and failed.
-func commandError(name string, err error, stderr string) error {
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) {
-		return err
-	}
-	if message := strings.TrimSpace(stderr); message != "" {
-		return errors.New(message)
-	}
-	return fmt.Errorf("%s: %w", name, err)
-}
-
 // ownerSuffix is added to the path of a managed working tree. The file has the
 // reason with which ci locked it in the repository. The reason is random, so no
 // other working tree has it.
@@ -242,7 +176,7 @@ const ownerSuffix = ".owner"
 // working tree that is not certainly the one that ci created, because checkout
 // would delete files there. It does not follow a symlink. exists is false if
 // there is nothing except an empty directory.
-func checkOwnWorktree(path, gitDir string) (exists bool, err error) {
+func (t tools) checkOwnWorktree(path, gitDir string) (exists bool, err error) {
 	errForeign := fmt.Errorf("%s is not a working tree that ci created; move it away", path)
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -268,6 +202,11 @@ func checkOwnWorktree(path, gitDir string) (exists bool, err error) {
 	if !ok {
 		return false, errForeign
 	}
+	if _, err := os.Lstat(admin); len(entries) == 1 && errors.Is(err, fs.ErrNotExist) {
+		// git was killed while it created or deleted the working tree. There is
+		// nothing except this useless file.
+		return false, os.Remove(link)
+	}
 	parent := filepath.Dir(admin)
 	if filepath.Base(parent) != "worktrees" || !sameFile(filepath.Dir(parent), gitDir) {
 		return false, errForeign
@@ -285,7 +224,9 @@ func checkOwnWorktree(path, gitDir string) (exists bool, err error) {
 		return false, errForeign
 	}
 	// The setting core.worktree could lead elsewhere.
-	if root, err := output(path, "git", "rev-parse", "--show-toplevel"); err != nil || !sameFile(root, path) {
+	if root, err := t.text(path, "git", "rev-parse", "--show-toplevel"); err != nil {
+		return false, err
+	} else if !sameFile(root, path) {
 		return false, errForeign
 	}
 	return true, nil
@@ -300,40 +241,25 @@ func sameFile(a, b string) bool {
 
 // checkUnchanged returns an error if a step left the working tree in another
 // state than the commit.
-func checkUnchanged(tree, commit string) error {
-	head, err := output(tree, "git", "rev-parse", "HEAD")
+func (t tools) checkUnchanged(tree, commit string) error {
+	head, err := t.text(tree, "git", "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
 	if head != commit {
 		return errors.New("a step moved HEAD to another commit")
 	}
-	dirty, err := isDirty(tree)
+	dirty, err := t.isDirty(tree)
 	if err == nil && dirty {
 		err = errors.New("the steps left uncommitted or untracked changes")
 	}
 	return err
 }
 
-// ghTimeout keeps a request that hangs from blocking the queue.
-const ghTimeout = time.Minute
-
-var errGHTimeout = fmt.Errorf("no answer after %v", ghTimeout)
-
-// gh runs a request to GitHub in a working tree and returns what it prints.
-func gh(ctx context.Context, tree string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, ghTimeout, errGHTimeout)
-	defer cancel()
-	// GH_REPO would win over the repository of the working tree.
-	env := slices.DeleteFunc(os.Environ(), func(entry string) bool { return strings.HasPrefix(entry, "GH_REPO=") })
-	out, err := rawOutput(ctx, tree, env, "gh", append([]string{"api"}, args...)...)
-	return strings.TrimSpace(string(out)), err
-}
-
 // githubRepository returns the owner and the name of the repository that
 // receives the statuses. gh chooses it from the remotes of the working tree.
-func githubRepository(ctx context.Context, tree string) (string, error) {
-	repo, err := gh(ctx, tree, "repos/{owner}/{repo}", "--jq", ".full_name")
+func (t tools) githubRepository(tree string) (string, error) {
+	repo, err := t.gh(tree, "repos/{owner}/{repo}", "--jq", ".full_name")
 	if err != nil {
 		return "", fmt.Errorf("cannot find the GitHub repository: %w", err)
 	}
@@ -345,8 +271,8 @@ func githubRepository(ctx context.Context, tree string) (string, error) {
 
 // checkPushed asks GitHub for the commit. Local remote-tracking branches can be
 // stale or belong to another remote.
-func checkPushed(ctx context.Context, tree, repo, sha string) error {
-	_, err := gh(ctx, tree, "--silent", "repos/"+repo+"/commits/"+sha)
+func (t tools) checkPushed(tree, repo, sha string) error {
+	_, err := t.gh(tree, "--silent", "repos/"+repo+"/commits/"+sha)
 	if err == nil {
 		return nil
 	}
@@ -358,8 +284,9 @@ func checkPushed(ctx context.Context, tree, repo, sha string) error {
 
 // postSignoff does not stop when the run is canceled, because nobody would know
 // whether GitHub has set the status.
-func postSignoff(tree, repo, sha, name, description string) error {
-	_, err := gh(context.Background(), tree, "--silent", "--method", "POST",
+func (t tools) postSignoff(tree, repo, sha, name, description string) error {
+	t.ctx = context.Background()
+	_, err := t.gh(tree, "--silent", "--method", "POST",
 		"repos/"+repo+"/statuses/"+sha,
 		"-f", "state=success",
 		"-f", "context="+name,

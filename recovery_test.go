@@ -29,7 +29,8 @@ var strayConfig = oneStep("Step", `run: |
   esac`) + `      - {name: Hold, run: 'if [ "$MODE" = orphan ]; then sleep 60; fi'}
 `
 
-func TestStopsStepsOfKilledRunner(t *testing.T) {
+func TestStopsStepsOfKilledDaemon(t *testing.T) {
+	t.Parallel()
 	// In the second case, the step that started the process has exited.
 	for _, mode := range []string{"foreground", "orphan"} {
 		t.Run(mode, func(t *testing.T) {
@@ -41,7 +42,7 @@ func TestStopsStepsOfKilledRunner(t *testing.T) {
 			second := f.enqueue("--no-signoff")
 			pid := f.pid()
 			t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
-			must(t, syscall.Kill(f.runnerPID(), syscall.SIGKILL))
+			must(t, syscall.Kill(f.daemonPID(), syscall.SIGKILL))
 			assert.OK(t, f.ci("wait", first).code == 137)
 			assert.OK(t, syscall.Kill(pid, 0) == syscall.ESRCH)
 			assert.OK(t, f.ci("wait", second).code == 0)
@@ -50,6 +51,7 @@ func TestStopsStepsOfKilledRunner(t *testing.T) {
 }
 
 func TestStopsBackgroundProcessesAfterRun(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, strayConfig)
 	f.setenv("MODE", "background")
 	assert.OK(t, f.run("--no-signoff").code == 0)
@@ -60,7 +62,8 @@ func TestStopsBackgroundProcessesAfterRun(t *testing.T) {
 	assert.OK(t, f.run("--no-signoff").code == 0)
 }
 
-func TestQueueWhileRunnerStops(t *testing.T) {
+func TestQueueWhileDaemonStops(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Step", `run: |
   [ -z "$SLOW" ] && exit
   trap 'touch stopping; sleep 2; exit 1' TERM
@@ -70,7 +73,7 @@ func TestQueueWhileRunnerStops(t *testing.T) {
 	f.setenv("SLOW", "1")
 	first := f.enqueue()
 	f.waitReady()
-	must(t, syscall.Kill(f.runnerPID(), syscall.SIGTERM))
+	must(t, syscall.Kill(f.daemonPID(), syscall.SIGTERM))
 	assert.OK(t, eventually(func() bool { return f.exists("stopping") }))
 	f.setenv("SLOW", "")
 	second := f.enqueue()
@@ -99,6 +102,7 @@ func TestCanceledRunIsNeverSignedOff(t *testing.T) {
 }
 
 func TestConfigSymlinkToOtherRepository(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Own", "run: 'true'"))
 	other := f.neighbor(oneStep("Other", "run: 'true'"))
 	must(t, os.Mkdir(filepath.Join(f.repo, "sub"), 0o755))
@@ -126,6 +130,7 @@ func TestConfigSymlinkToOtherRepository(t *testing.T) {
 }
 
 func TestWaitGetsResultDespitePruning(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	id := f.enqueue()
 	f.waitReady()
@@ -135,11 +140,11 @@ func TestWaitGetsResultDespitePruning(t *testing.T) {
 		return cmd, func() string { return stdout.String() + stderr.String() }
 	}
 	// These runs finish first, although they were queued later.
+	template := *f.record(id)
 	fill := func() {
 		must(t, f.store.locked(func() error {
 			for range keepRuns + 5 {
-				r := *f.record(id)
-				r.ID, r.State = 0, running
+				r := template
 				if err := f.addLocked(&r); err != nil {
 					return err
 				}
@@ -160,7 +165,7 @@ func TestWaitGetsResultDespitePruning(t *testing.T) {
 	assert.OK(t, waiting.ProcessState.ExitCode() == 0)
 
 	// The other one has not looked at the result yet.
-	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
+	assert.OK(t, eventually(func() bool { return f.record(id).State == finished }))
 	fill()
 	must(t, paused.Process.Signal(syscall.SIGCONT))
 	paused.Wait()
@@ -182,6 +187,7 @@ func (f *fixture) addLocked(r *runRecord) error {
 }
 
 func TestLastRunOfOtherWorktree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Step", `run: exit "$CODE"`))
 	f.setenv("CODE", "0")
 	f.enqueue()
@@ -196,6 +202,7 @@ func TestLastRunOfOtherWorktree(t *testing.T) {
 }
 
 func TestDoesNotTouchForeignWorktree(t *testing.T) {
+	t.Parallel()
 	for name, place := range map[string]func(f *fixture){
 		"symlink to the working tree": func(f *fixture) {
 			must(f.t, os.Symlink(f.repo, f.tree()))
@@ -284,6 +291,7 @@ func alive(cmd *exec.Cmd) bool {
 }
 
 func TestProcessGroup(t *testing.T) {
+	t.Parallel()
 	g := newGroup(t)
 	assert.OK(t, g.mustInspect(t) == groupIdle)
 	first := g.start(t, "echo; exec sleep 60")
@@ -303,6 +311,7 @@ func TestProcessGroup(t *testing.T) {
 }
 
 func TestProcessGroupThatIsNotStoredEnds(t *testing.T) {
+	t.Parallel()
 	var stored processGroup
 	_, err := startGroup(func(g processGroup) error {
 		stored = g
@@ -313,6 +322,7 @@ func TestProcessGroupThatIsNotStoredEnds(t *testing.T) {
 }
 
 func TestDoesNotStopUnrelatedProcessGroup(t *testing.T) {
+	t.Parallel()
 	// The group has a recorded ID, but started later, even if only a little.
 	g := newGroup(t)
 	other := g.start(t, "echo; exec sleep 60")
@@ -335,6 +345,7 @@ func TestDoesNotStopUnrelatedProcessGroup(t *testing.T) {
 }
 
 func TestRunFailsWhileProcessesMayBeLeft(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, strayConfig)
 	f.setenv("MODE", "foreground")
 	first := f.enqueue("--no-signoff")
@@ -344,7 +355,7 @@ func TestRunFailsWhileProcessesMayBeLeft(t *testing.T) {
 	guard, err := syscall.Getpgid(pid)
 	must(t, err)
 	must(t, syscall.Kill(guard, syscall.SIGKILL))
-	must(t, syscall.Kill(f.runnerPID(), syscall.SIGKILL))
+	must(t, syscall.Kill(f.daemonPID(), syscall.SIGKILL))
 	f.setenv("MODE", "check")
 	second := f.enqueue("--no-signoff")
 	want := fmt.Sprintf("process group %d may still have processes of a step", guard)
@@ -366,6 +377,7 @@ func TestRunFailsWhileProcessesMayBeLeft(t *testing.T) {
 }
 
 func TestReportsEnvironmentThatCannotBeDeleted(t *testing.T) {
+	t.Parallel()
 	s := &store{dir: t.TempDir()}
 	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
 	r := &runRecord{State: queued}
@@ -408,6 +420,7 @@ func (f *fixture) readTree(name string) string {
 }
 
 func TestSubmodules(t *testing.T) {
+	t.Parallel()
 	// The step fails if it finds anything that an earlier run has left, except
 	// ignored files.
 	f, lib := newSubmoduleFixture(t, `cat lib/file lib/nested/file
@@ -453,6 +466,7 @@ func TestSubmoduleChangesPreventSignoff(t *testing.T) {
 }
 
 func TestSubmoduleThatCannotBeUpdated(t *testing.T) {
+	t.Parallel()
 	f, lib := newSubmoduleFixture(t, "mkdir -p lib/cache; touch reached")
 	assert.OK(t, f.run("--no-signoff").code == 0)
 
@@ -482,7 +496,8 @@ func TestSubmoduleThatCannotBeUpdated(t *testing.T) {
 }
 
 func TestStopsSubmoduleUpdate(t *testing.T) {
-	for _, how := range []string{"cancel", "kill the runner"} {
+	t.Parallel()
+	for _, how := range []string{"cancel", "kill the daemon"} {
 		t.Run(how, func(t *testing.T) {
 			f, _ := newSubmoduleFixture(t, "echo reached")
 			// A server that never answers.
@@ -505,13 +520,7 @@ func TestStopsSubmoduleUpdate(t *testing.T) {
 				assert.OK(t, f.ci("cancel", id).code == 0)
 			} else {
 				want = 137
-				out, err := output("/", "pgrep", "-f", os.Args[0]+" "+runnerCommand)
-				must(t, err)
-				for _, line := range strings.Fields(out) {
-					runner, err := strconv.Atoi(line)
-					must(t, err)
-					must(t, syscall.Kill(runner, syscall.SIGKILL))
-				}
+				f.killDaemon()
 			}
 			got := f.ci("wait", id)
 			assert.OK(t, got.code == want)
@@ -521,9 +530,10 @@ func TestStopsSubmoduleUpdate(t *testing.T) {
 	}
 }
 
-func TestStopsStepStartedJustBeforeRunnerIsKilled(t *testing.T) {
+func TestStopsStepStartedJustBeforeDaemonIsKilled(t *testing.T) {
+	t.Parallel()
 	// Storing the state of so many steps takes longer than the step needs to
-	// kill the runner.
+	// kill the daemon.
 	var config strings.Builder
 	config.WriteString(`checks:
   - name: First
@@ -553,7 +563,7 @@ func TestStopsStepStartedJustBeforeRunnerIsKilled(t *testing.T) {
 			}
 		}
 	})
-	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
+	assert.OK(t, eventually(func() bool { return !f.daemonActive() }))
 	f.setenv("MODE", "check")
 	second := f.enqueue("--no-signoff", "--check", "First")
 	assert.OK(t, f.ci("wait", first).code == 137)
@@ -561,11 +571,12 @@ func TestStopsStepStartedJustBeforeRunnerIsKilled(t *testing.T) {
 }
 
 func TestSignalLeavesNoRunInQueue(t *testing.T) {
+	t.Parallel()
 	f, marker := newBlockedFixture(t)
 	f.enqueue()
 	f.waitReady()
 	f.enqueue()
-	must(t, syscall.Kill(f.runnerPID(), syscall.SIGTERM))
+	must(t, syscall.Kill(f.daemonPID(), syscall.SIGTERM))
 	must(t, os.WriteFile(marker, nil, 0o644))
 	// No other command starts a runner.
 	for id, code := range map[string]int{"1": 143, "2": 0} {
@@ -575,6 +586,7 @@ func TestSignalLeavesNoRunInQueue(t *testing.T) {
 }
 
 func TestDoesNotTouchWorktreeOfUserAtManagedPath(t *testing.T) {
+	t.Parallel()
 	for _, used := range []bool{false, true} {
 		f := newFixture(t, oneStep("Step", "run: 'true'"))
 		if used { // Then the user has replaced the one of ci.
@@ -592,6 +604,7 @@ func TestDoesNotTouchWorktreeOfUserAtManagedPath(t *testing.T) {
 }
 
 func TestSubmoduleWithUpdateNone(t *testing.T) {
+	t.Parallel()
 	f, _ := newSubmoduleFixture(t, "cat lib/file")
 	f.git("config", "-f", ".gitmodules", "submodule.lib.update", "none")
 	f.git("config", "submodule.lib.update", "none")
@@ -601,10 +614,10 @@ func TestSubmoduleWithUpdateNone(t *testing.T) {
 }
 
 func TestListShowsRunsThatFinishedLast(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Step", "run: 'true'"))
 	f.enqueue()
 	assert.OK(t, f.ci("wait", "1").code == 0)
-	assert.OK(t, eventually(func() bool { return !f.runnerActive() }))
 	must(t, f.store.locked(func() error {
 		for range listedRuns + 5 {
 			r := *f.record("1")
@@ -626,6 +639,7 @@ func TestListShowsRunsThatFinishedLast(t *testing.T) {
 }
 
 func TestKeepsRepositoriesInManagedWorktree(t *testing.T) {
+	t.Parallel()
 	const kept = "is a repository inside the managed working tree"
 	for name, c := range map[string]struct {
 		place func(f *fixture)
@@ -686,6 +700,7 @@ func TestKeepsRepositoriesInManagedWorktree(t *testing.T) {
 }
 
 func TestKeepsRepositoriesInSubmodules(t *testing.T) {
+	t.Parallel()
 	f, lib := newSubmoduleFixture(t, "'true'")
 	f.setenv("GIT_ALLOW_PROTOCOL", "file")
 	assert.Require(t, f.run("--no-signoff").code == 0)
@@ -716,6 +731,7 @@ func TestKeepsRepositoriesInSubmodules(t *testing.T) {
 }
 
 func TestKeepsNeighborsOfBrokenWorktree(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Step", "run: 'true'"))
 	assert.Require(t, f.run("--no-signoff").code == 0)
 	f.git("worktree", "add", "-q", "-b", "mine", f.tree()+".old")
@@ -740,6 +756,7 @@ func TestSignoffIgnoresGHRepo(t *testing.T) {
 }
 
 func TestConfigKeepsFinalNewlines(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `checks:
   - name: Main
     steps:
@@ -754,4 +771,77 @@ func TestConfigKeepsFinalNewlines(t *testing.T) {
 
 `)
 	assert.OK(t, strings.Contains(f.run("--no-signoff").stdout, "] Count\n3\n"))
+}
+
+func TestStopsRequestsOfKilledDaemon(t *testing.T) {
+	for _, hook := range []string{"GH_HOOK", "GH_POST_HOOK"} {
+		t.Run(hook, func(t *testing.T) {
+			f := newSignoffFixture(t, oneStep("Step", `run: "[ -z \"$CHECK\" ] || { sleep 1; test ! -e stray; }"`))
+			f.setenv(hook, "echo $$ > pid; touch ready; while :; do touch stray; sleep 0.05; done")
+			first := f.enqueue()
+			f.waitReady()
+			pid := f.pid()
+			t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+			f.killDaemon()
+			f.setenv("CHECK", "1")
+			second := f.enqueue("--no-signoff")
+			assert.OK(t, f.ci("wait", first).code == 137)
+			assert.OK(t, gone(pid))
+			assert.OK(t, f.ci("wait", second).code == 0)
+			assert.OK(t, f.request() == nil)
+		})
+	}
+}
+
+func TestEveryCommandRecovers(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{
+		{"wait", "1"}, {"logs", "1"}, {"list"}, {"cancel", "1"}, {"cancel", "9"}, {"--no-signoff"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, strayConfig)
+			f.setenv("MODE", "foreground")
+			f.enqueue("--no-signoff")
+			f.waitReady()
+			f.setenv("MODE", "check")
+			f.enqueue("--no-signoff")
+			pid := f.pid()
+			t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) })
+			f.killDaemon()
+			f.ci(args...)
+			// No other command runs from here on.
+			for id := range 2 {
+				assert.Require(t, eventually(func() bool { return f.record(strconv.Itoa(id+1)).State == finished }))
+			}
+			code := *f.record("1").ExitCode
+			assert.OK(t, code == 137 || code == 143 && args[0] == "cancel")
+			assert.OK(t, gone(pid))
+			assert.OK(t, *f.record("2").ExitCode == 0)
+		})
+	}
+}
+
+func TestKeepsRunsWithReaders(t *testing.T) {
+	t.Parallel()
+	s := &store{dir: t.TempDir()}
+	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
+	add := func() *runRecord {
+		r := &runRecord{State: queued}
+		must(t, s.add(r, nil))
+		must(t, s.end(r, 0))
+		return r
+	}
+	first := add()
+	_, err := s.find(request{ID: first.ID})
+	must(t, err)
+	for range keepRuns + 5 {
+		add()
+	}
+	_, err = s.load(first.ID)
+	assert.OK(t, err == nil)
+	s.release(first.ID)
+	add()
+	_, err = s.load(first.ID)
+	assert.OK(t, err != nil)
 }

@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,15 +15,13 @@ import (
 	"time"
 )
 
-// runnerCommand is the argument with which ci starts itself as the runner.
-const runnerCommand = "__runner"
-
 // pollInterval is the time between two looks at the files of a run.
 const pollInterval = 100 * time.Millisecond
 
 // newRun returns a run for HEAD of the repository that contains the config. An
 // error means that there is nothing that could be queued.
 func newRun(opts options) (*runRecord, error) {
+	t := clientTools()
 	path := opts.config
 	if path == "" {
 		var err error
@@ -37,6 +35,7 @@ func newRun(opts options) (*runRecord, error) {
 	}
 	dir := filepath.Dir(path)
 	r := &runRecord{
+		Key:        rand.Text(),
 		OnlyChecks: opts.checks,
 		OnlySteps:  opts.steps,
 		FailFast:   opts.failFast,
@@ -44,35 +43,35 @@ func newRun(opts options) (*runRecord, error) {
 		State:      queued,
 		QueuedAt:   time.Now(),
 	}
-	if r.Repo, err = output(dir, "git", "rev-parse", "--show-toplevel"); err != nil {
+	if r.Repo, err = t.text(dir, "git", "rev-parse", "--show-toplevel"); err != nil {
 		return nil, fmt.Errorf("cannot find the repository of %s: %w", path, err)
 	}
 	// A symlink must not lead to another repository. If it is not committed, ci
 	// would otherwise look for changes only in the other one.
 	for _, link := range links {
-		root, err := output(filepath.Dir(link), "git", "rev-parse", "--show-toplevel")
+		root, err := t.text(filepath.Dir(link), "git", "rev-parse", "--show-toplevel")
 		if err == nil && root != r.Repo {
 			return nil, fmt.Errorf("%s is a symlink to another repository, %s", link, r.Repo)
 		}
 	}
-	if r.GitDir, err = commonGitDir(dir); err != nil {
+	if r.GitDir, err = t.commonGitDir(dir); err != nil {
 		return nil, err
 	}
-	if r.Commit, err = output(dir, "git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
+	if r.Commit, err = t.text(dir, "git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
 		return nil, fmt.Errorf("%s has no commit to run", r.Repo)
 	}
-	if dirty, err := isDirty(r.Repo); err != nil {
+	if dirty, err := t.isDirty(r.Repo); err != nil {
 		return nil, err
 	} else if dirty {
 		return nil, errors.New("the working tree has uncommitted or untracked changes, but ci runs the commit; commit, stash, or ignore them first")
 	}
 	// The working tree is clean, so its symlinks are those of the commit.
-	prefix, err := output(dir, "git", "rev-parse", "--show-prefix")
+	prefix, err := t.text(dir, "git", "rev-parse", "--show-prefix")
 	if err != nil {
 		return nil, err
 	}
 	r.Config = prefix + filepath.Base(path)
-	conf, err := loadCommittedConfig(r.GitDir, r.Commit, r.Config)
+	conf, err := t.loadCommittedConfig(r.GitDir, r.Commit, r.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +83,7 @@ func newRun(opts options) (*runRecord, error) {
 		complain("nothing to sign off: signoff is false for every selected check")
 	}
 	logs := logNames(checks)
-	for i, c := range newRunner(checks, nil, "").checks {
+	for i, c := range newRunner(checks, nil, "", nil).checks {
 		r.Checks = append(r.Checks, c.record(logs[i], nil))
 	}
 	return r, nil
@@ -94,7 +93,7 @@ func newRun(opts options) (*runRecord, error) {
 // out the variables that bind git to a repository. A git hook that runs ci
 // exports them, and they would lead away from the managed working tree.
 func runEnvironment() ([]string, error) {
-	local, err := output(".", "git", "rev-parse", "--local-env-vars")
+	local, err := clientTools().text(".", "git", "rev-parse", "--local-env-vars")
 	if err != nil {
 		return nil, err
 	}
@@ -148,45 +147,8 @@ func (c checkResult) record(log string, active *activeCheck) checkRecord {
 	return rec
 }
 
-// runQueue is the runner. It runs everything in the queue and returns when the
-// queue is empty, or at once if there is another runner.
-func runQueue(s *store) error {
-	quit := make(chan os.Signal, 2)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-
-	var lock *os.File
-	err := s.locked(func() (err error) {
-		lock, err = s.lockRunner()
-		return err
-	})
-	if err != nil || lock == nil {
-		return err
-	}
-	if err := s.recover(); err != nil {
-		return err
-	}
-	for {
-		select {
-		case <-quit:
-			return s.handOver(lock)
-		default:
-		}
-		r, err := s.next(lock)
-		if err != nil || r == nil {
-			return err
-		}
-		stopped, err := s.execute(r, quit)
-		if err != nil {
-			return err
-		}
-		if stopped {
-			return s.handOver(lock)
-		}
-	}
-}
-
-// recover ends the run of a runner that was killed, and stops its steps. There
-// is no other runner meanwhile.
+// recover ends the run of a daemon that was killed, and stops everything that the
+// daemon had started for it.
 func (s *store) recover() error {
 	runs, err := s.all()
 	if err != nil {
@@ -196,9 +158,14 @@ func (s *store) recover() error {
 		if r.State != running {
 			continue
 		}
-		r.Problems = append(r.Problems, "the runner was killed or the machine stopped before the run finished")
+		r.Problems = append(r.Problems, "the daemon was killed or the machine stopped before the run finished")
 		r.stopGroups()
-		err := s.locked(func() error { return s.end(r, 128+int(syscall.SIGKILL)) })
+		err := s.locked(func() error {
+			if s.canceled(r.ID) {
+				return s.end(r, 128+int(syscall.SIGTERM))
+			}
+			return s.end(r, 128+int(syscall.SIGKILL))
+		})
 		if err != nil {
 			return err
 		}
@@ -207,7 +174,7 @@ func (s *store) recover() error {
 }
 
 // stopGroups stops what the run has left. If that is not possible, the record
-// keeps the groups. This can take a while, so do not hold the queue lock.
+// keeps the groups. This can take a while, so do not hold the lock.
 func (r *runRecord) stopGroups() {
 	if err := stopLeftovers(r.Groups); err != nil {
 		r.Groups = withoutGone(r.Groups)
@@ -238,47 +205,10 @@ func (s *store) checkLeftovers() error {
 	return nil
 }
 
-// handOver releases the runner lock after a signal. If there are runs in the
-// queue, it starts another runner. A run that is added later finds no runner.
-func (s *store) handOver(lock *os.File) error {
-	return s.locked(func() error {
-		runs, err := s.all()
-		if err != nil {
-			return err
-		}
-		lock.Close()
-		if !slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State == queued }) {
-			return nil
-		}
-		return s.startRunner()
-	})
-}
-
-// next marks the first queued run as running and returns it. If there is none,
-// it releases the runner lock and returns nil. Both happen with the queue lock,
-// so that ensureRunner cannot see a runner that takes no more runs.
-func (s *store) next(lock *os.File) (first *runRecord, err error) {
-	err = s.locked(func() error {
-		runs, err := s.all()
-		if err != nil {
-			return err
-		}
-		i := slices.IndexFunc(runs, func(r *runRecord) bool { return r.State == queued })
-		if i < 0 {
-			return lock.Close()
-		}
-		first = runs[i]
-		now := time.Now()
-		first.State, first.Started = running, &now
-		return s.save(first)
-	})
-	return first, err
-}
-
-// execute runs r and stores the result. It reports whether the runner itself
+// execute runs r and stores the result. It reports whether the daemon itself
 // received a signal. An error means that the state directory is unusable.
 func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err error) {
-	// The run receives signals to the runner and requests to cancel it.
+	// The run receives signals to the daemon and requests to cancel it.
 	signals := make(chan os.Signal, 2)
 	ctx, stop := context.WithCancelCause(context.Background())
 	defer stop(nil)
@@ -312,7 +242,10 @@ func (s *store) execute(r *runRecord, quit <-chan os.Signal) (stopped bool, err 
 	}()
 
 	code, err := s.perform(ctx, r, signals)
-	if err != nil {
+	var sig stopSignal
+	if errors.As(err, &sig) {
+		code = 128 + int(sig) // The signal made a program such as git fail.
+	} else if err != nil {
 		r.Problems = append(r.Problems, err.Error())
 		code = exitFailed
 	}
@@ -348,13 +281,6 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 	if err != nil {
 		return 0, fmt.Errorf("cannot read the environment of the run: %w", err)
 	}
-	// Runs never overlap, so each one can have the whole process environment.
-	os.Clearenv()
-	for _, entry := range env {
-		name, value, _ := strings.Cut(entry, "=")
-		os.Setenv(name, value)
-	}
-
 	if err := s.checkLeftovers(); err != nil {
 		return 0, err
 	}
@@ -362,14 +288,12 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		r.Groups = append(withoutGone(r.Groups), g)
 		return s.save(r)
 	}
-	tree, err := s.checkout(ctx, r.GitDir, r.Commit, store)
-	if sig, ok := context.Cause(ctx).(stopSignal); ok {
-		return 128 + int(sig), nil
-	}
+	t := tools{ctx: ctx, env: env, store: store}
+	tree, err := s.checkout(t, r.GitDir, r.Commit)
 	if err != nil {
 		return 0, fmt.Errorf("cannot check out %.12s: %w", r.Commit, err)
 	}
-	conf, err := loadCommittedConfig(r.GitDir, r.Commit, r.Config)
+	conf, err := t.loadCommittedConfig(r.GitDir, r.Commit, r.Config)
 	if err != nil {
 		return 0, err
 	}
@@ -377,7 +301,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 	if err != nil {
 		return 0, err
 	}
-	run := newRunner(checks, conf.Groups, filepath.Join(tree, filepath.Dir(r.Config)))
+	run := newRunner(checks, conf.Groups, filepath.Join(tree, filepath.Dir(r.Config)), env)
 	run.failFast = r.FailFast
 	run.signals = signals
 	for _, c := range r.Checks {
@@ -419,7 +343,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		code = exitFailed
 	}
 	if r.Signoff == nil || *r.Signoff {
-		signoffCode := s.signOff(ctx, r, run.report, tree)
+		signoffCode := s.signOff(t, r, run.report, tree)
 		if signoffCode != exitOK {
 			code = signoffCode
 		}
@@ -429,7 +353,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 
 // signOff sets a commit status for each check that passed, unless the check
 // turns signoff off. It returns the exit code for the signoff alone.
-func (s *store) signOff(ctx context.Context, r *runRecord, report report, tree string) int {
+func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
 	required := r.Signoff != nil && *r.Signoff
 	problem := func(format string, args ...any) {
 		r.Problems = append(r.Problems, fmt.Sprintf(format, args...))
@@ -460,20 +384,20 @@ func (s *store) signOff(ctx context.Context, r *runRecord, report report, tree s
 		err = errors.New("--step selects only some of the steps")
 	}
 	if err == nil {
-		err = checkUnchanged(tree, r.Commit)
+		err = t.checkUnchanged(tree, r.Commit)
 	}
 	var repo string
 	if err == nil {
-		repo, err = githubRepository(ctx, tree)
+		repo, err = t.githubRepository(tree)
 	}
 	if err == nil {
-		err = checkPushed(ctx, tree, repo, r.Commit)
+		err = t.checkPushed(tree, repo, r.Commit)
 	}
 	if err == nil {
-		err = s.startSigningOff(ctx, r)
+		err = s.startSigningOff(t.ctx, r)
 	}
 	// If the run was stopped, that is the reason, even if it made gh fail.
-	if cause := context.Cause(ctx); cause != nil && !r.SigningOff {
+	if cause := context.Cause(t.ctx); cause != nil && !r.SigningOff {
 		err = cause
 	}
 	if sig, ok := err.(stopSignal); ok {
@@ -494,7 +418,7 @@ func (s *store) signOff(ctx context.Context, r *runRecord, report report, tree s
 		name := "signoff/" + string(c.check.Name.text)
 		description := fmt.Sprintf("%d/%d steps passed in %s",
 			len(c.steps), len(c.steps), formatDuration(c.elapsed))
-		if err := postSignoff(tree, repo, r.Commit, name, description); err != nil {
+		if err := t.postSignoff(tree, repo, r.Commit, name, description); err != nil {
 			problem("signoff failed for %s: %v", names[i], err)
 			code = exitFailed
 			continue

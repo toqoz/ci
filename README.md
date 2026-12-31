@@ -196,18 +196,26 @@ Once `ci` has started to set commit statuses, it is too late: `ci cancel` exits 
 
 Runs execute one at a time, in the order in which you queued them.
 The queue belongs to your user account, so another user of the machine has another one.
-There is nothing to install or start. If no runner is active, `ci` starts one in the background. It exits when the queue is empty.
+A daemon runs the queue. There is nothing to set up: if it is not there, any `ci` command that uses the queue starts it, and it stays in the background, using almost no CPU time.
 
-If the machine restarts or the runner is killed, the current run counts as interrupted, and the other runs stay in the queue. The next `ci` command, such as `ci list`, starts a runner that continues with them.
-If the runner receives `SIGTERM`, it stops the current run and exits, and another runner continues with the queue. To remove a run from the queue, use `ci cancel`.
-
-Each step runs in its own process group. Processes that the steps leave in the background are stopped when the run ends. If the runner was killed, the next one stops the steps that are still running before it starts another run. In both cases, `ci` sends `SIGTERM`, and `SIGKILL` after 5 seconds.
-This does not reach a process that has moved to another process group, such as a daemon.
+Each step runs in its own process group. Processes that the steps leave in the background are stopped when the run ends: `ci` sends `SIGTERM`, and `SIGKILL` after 5 seconds.
+This does not reach a process that has moved to another process group, such as a daemon that a step starts. `ci` does not isolate checks, so a step has to stop such a process itself.
 
 The first process of each group is a small shell named `ci-guard`. `ci` uses it to recognize the group. If something else has killed the guard, `ci` cannot be sure that the processes are those of the step, so it does not stop them. Runs then fail with a message that names the process group until you have stopped it.
 
 A run has the environment variables of the shell in which you queued it, except those that tell git which repository to use, such as `GIT_DIR`.
 Until the run finishes, `ci` keeps them in a file that only you can read.
+Resource limits (`ulimit`), the umask, and restrictions such as a sandbox come from the shell that started the daemon instead. If they are wrong, stop the daemon, and run `ci list` in another shell.
+
+### The daemon
+
+You do not have to know about the daemon in daily use. It keeps nothing only in memory, so it can stop at any time:
+
+- **It is killed, or the machine restarts.** The current run counts as interrupted. The next `ci` command starts another daemon, which first stops what is left of that run, including steps and requests to GitHub, and then continues with the queue. A `ci wait` or `ci logs -f` that is still running does this at once and goes on. If there is none, nothing happens until you run `ci` again, because nothing else watches the daemon.
+- **It receives `SIGTERM`.** It stops the current run and exits. If there are runs in the queue, another daemon starts and continues with them.
+- **You run another version of `ci`.** That version replaces the daemon. If a run is active, the old daemon finishes it first and answers meanwhile. If the two versions cannot talk to each other, the command waits until then. `ci` compares the path, the size, and the modification time of the program file, so a new build also counts as another version.
+
+To stop the daemon, cancel the runs in the queue, and then run `kill "$(cat ~/.local/state/ci/daemon.lock)"`. It also exits if you delete the state directory.
 
 ### Where files are
 
@@ -218,6 +226,9 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 | `runs/<ID>/<check>.log` | The output of one check, written while it runs. `<check>` is the name of the check, shortened to 100 characters. Characters other than ASCII letters, digits, `.`, `_`, and `-` become `-`, and so does a `.` at the start. If another check of the run already has the file name, ignoring case, `-2`, `-3`, and so on follows. `run.json` has the file name of each check. |
 | `runs/<ID>/run.json` | The state and the result of the run: the exit code, and the status and duration of each check and step. |
 | `worktrees/<repository>-<hash>/` | The working tree in which `ci` runs the commits of one repository. |
+| `daemon.sock` | The socket on which the daemon answers the `ci` commands. |
+| `daemon.lock` | The process ID of the daemon, which keeps the file locked. |
+| `daemon.log` | Problems that the daemon could not store in a run. |
 
 `ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.
 
@@ -248,7 +259,7 @@ git push
 ci
 ```
 
-After all checks of a run have finished, the runner calls `gh api` once for each check that passed and sets a `success` status on the commit.
+After all checks of a run have finished, the daemon calls `gh api` once for each check that passed and sets a `success` status on the commit.
 The status is named `signoff/<check name>`, for example `signoff/ios`. A check with `signoff: false` gets no status.
 A check that fails does not keep the others from being signed off.
 `gh` handles authentication and chooses the repository from the remotes. If you have several, choose one with `gh repo set-default`. `ci` ignores `GH_REPO`.

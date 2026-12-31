@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -187,7 +186,7 @@ func (c command) String() string {
 
 // findConfig returns the path of ci.yaml in the root of the git repository.
 func findConfig() (string, error) {
-	root, err := output(".", "git", "rev-parse", "--show-toplevel")
+	root, err := clientTools().text(".", "git", "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", fmt.Errorf("cannot find the repository root: %w", err)
 	}
@@ -261,8 +260,8 @@ func loadConfig(path string) (*config, error) {
 
 // loadCommittedConfig reads a config file from a commit. The path is relative
 // to the root of the repository.
-func loadCommittedConfig(gitDir, commit, path string) (*config, error) {
-	data, err := rawOutput(context.Background(), gitDir, nil, "git", "cat-file", "blob", commit+":"+path)
+func (t tools) loadCommittedConfig(gitDir, commit, path string) (*config, error) {
+	data, err := t.output(gitDir, "git", "cat-file", "blob", commit+":"+path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s from the commit: %w", path, err)
 	}

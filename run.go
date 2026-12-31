@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -96,6 +97,7 @@ func formatDuration(d time.Duration) string {
 // runner runs checks and collects the results.
 type runner struct {
 	dir      string
+	env      []string
 	groups   map[text]group
 	failFast bool
 	signals  <-chan os.Signal
@@ -112,8 +114,8 @@ type runner struct {
 	report
 }
 
-func newRunner(checks []check, groups map[text]group, dir string) *runner {
-	r := &runner{dir: dir, groups: groups, abort: make(chan struct{})}
+func newRunner(checks []check, groups map[text]group, dir string, env []string) *runner {
+	r := &runner{dir: dir, env: env, groups: groups, abort: make(chan struct{})}
 	for _, c := range checks {
 		steps := make([]result, len(c.Steps))
 		for i, s := range c.Steps {
@@ -172,9 +174,9 @@ type process struct {
 }
 
 // startStep starts a step. If that fails, wait returns the failure.
-func startStep(s step, dir string, output *os.File, store func(processGroup) error) *process {
+func startStep(s step, dir string, env []string, output *os.File, store func(processGroup) error) *process {
 	p := &process{step: s, started: time.Now(), exited: make(chan struct{})}
-	if p.cmd, p.err = newCommand(s, dir); p.err != nil {
+	if p.cmd, p.err = newCommand(s, dir, env); p.err != nil {
 		return p
 	}
 	// This is a file, so Wait does not wait for background processes that keep
@@ -184,7 +186,7 @@ func startStep(s step, dir string, output *os.File, store func(processGroup) err
 	if p.group, p.err = startGroup(store); p.err != nil {
 		return p
 	}
-	// A timeout can stop everything in the group. The runner has no terminal, so
+	// A timeout can stop everything in the group. The daemon has no terminal, so
 	// stdin stays empty, and it forwards the signals it receives.
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: p.group.ID}
 	if p.err = p.cmd.Start(); p.err != nil {
@@ -198,7 +200,7 @@ func startStep(s step, dir string, output *os.File, store func(processGroup) err
 	return p
 }
 
-func newCommand(s step, dir string) (*exec.Cmd, error) {
+func newCommand(s step, dir string, env []string) (*exec.Cmd, error) {
 	argv := s.Run.argv()
 	cwd, err := filepath.EvalSymlinks(joinPath(dir, string(s.Cwd)))
 	if err != nil {
@@ -206,14 +208,14 @@ func newCommand(s step, dir string) (*exec.Cmd, error) {
 	}
 	searchPath, ok := s.Env["PATH"]
 	if !ok {
-		searchPath = text(os.Getenv("PATH"))
+		searchPath = text(getenv(env, "PATH"))
 	}
 	program, err := findProgram(argv[0], string(searchPath), cwd)
 	if err != nil {
 		return nil, err
 	}
 	cmd := &exec.Cmd{Path: program, Args: argv, Dir: cwd}
-	cmd.Env = cmd.Environ()
+	cmd.Env = append(slices.Clip(env), "PWD="+cwd)
 	for key, value := range s.Env {
 		cmd.Env = append(cmd.Env, string(key+"="+value))
 	}
@@ -255,7 +257,8 @@ func (p *process) wait(signals <-chan os.Signal, abort <-chan struct{}, onTimeou
 }
 
 // findProgram looks for name in searchPath, the PATH that the step receives.
-// exec.Command would use the PATH of the runner instead. Relative entries start at cwd.
+// exec.Command would use the PATH of the daemon instead. Relative entries start
+// at cwd.
 func findProgram(name, searchPath, cwd string) (string, error) {
 	if strings.Contains(name, "/") {
 		return name, nil
@@ -269,7 +272,7 @@ func findProgram(name, searchPath, cwd string) (string, error) {
 }
 
 // stop sends sig to the process group of the step and waits until only the guard
-// is left. It kills what is left after stopGrace, or as soon as the runner
+// is left. It kills what is left after stopGrace, or as soon as the daemon
 // receives another signal, which it returns.
 func (p *process) stop(sig syscall.Signal, signals <-chan os.Signal) syscall.Signal {
 	var second syscall.Signal

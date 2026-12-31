@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -114,7 +115,7 @@ func readGitFile(tree string) (string, bool) {
 
 // checkBeforeCheckout returns a foreignError if git would overwrite one of the
 // repositories when it checks out commit in the working tree dir.
-func checkBeforeCheckout(dir, commit string, repos []nestedRepository) error {
+func (t tools) checkBeforeCheckout(dir, commit string, repos []nestedRepository) error {
 	for _, repo := range repos {
 		path := foreign([]nestedRepository{repo})
 		if path == "" {
@@ -124,7 +125,7 @@ func checkBeforeCheckout(dir, commit string, repos []nestedRepository) error {
 		if err != nil {
 			return err
 		}
-		if inCommit(dir, commit, name, repo.submodule) {
+		if t.inCommit(dir, commit, name, repo.submodule) {
 			return foreignError{path}
 		}
 	}
@@ -134,7 +135,7 @@ func checkBeforeCheckout(dir, commit string, repos []nestedRepository) error {
 // checkBeforeClean returns a foreignError if git would delete one of the
 // repositories when it deletes untracked files in the working tree dir. Ignored
 // repositories can stay, because build tools keep some in their caches.
-func checkBeforeClean(dir string, repos []nestedRepository) error {
+func (t tools) checkBeforeClean(dir string, repos []nestedRepository) error {
 	for _, repo := range repos {
 		path := foreign([]nestedRepository{repo})
 		if path == "" {
@@ -145,23 +146,25 @@ func checkBeforeClean(dir string, repos []nestedRepository) error {
 			return err
 		}
 		if repo.submodule {
-			commit, err := submoduleCommit(dir, name)
+			commit, err := t.submoduleCommit(dir, name)
 			if err != nil {
 				return err
 			}
 			if commit != "" {
 				// ci updates this submodule and cleans it separately.
-				if err := checkBeforeCheckout(repo.path, commit, repo.nested); err != nil {
+				if err := t.checkBeforeCheckout(repo.path, commit, repo.nested); err != nil {
 					return err
 				}
-				if err := checkBeforeClean(repo.path, repo.nested); err != nil {
+				if err := t.checkBeforeClean(repo.path, repo.nested); err != nil {
 					return err
 				}
 				continue
 			}
 		}
 		// git check-ignore also fails if the path is not ignored.
-		if _, err = output(dir, "git", "check-ignore", "--quiet", "--", "./"+name); err != nil {
+		if _, err = t.text(dir, "git", "check-ignore", "--quiet", "--", "./"+name); context.Cause(t.ctx) != nil {
+			return err
+		} else if err != nil {
 			return foreignError{path}
 		}
 	}
@@ -170,9 +173,9 @@ func checkBeforeClean(dir string, repos []nestedRepository) error {
 
 // submoduleCommit returns the commit that the index has for a submodule, or an
 // empty string if there is no submodule at the path.
-func submoduleCommit(dir, path string) (string, error) {
+func (t tools) submoduleCommit(dir, path string) (string, error) {
 	// Format: mode, object, stage, tab, path.
-	entry, err := output(dir, "git", "ls-files", "--stage", "--", "./"+path)
+	entry, err := t.text(dir, "git", "ls-files", "--stage", "--", "./"+path)
 	if fields := strings.Fields(entry); err == nil && len(fields) > 1 && fields[0] == "160000" {
 		return fields[1], nil
 	}
@@ -182,11 +185,11 @@ func submoduleCommit(dir, path string) (string, error) {
 // inCommit reports whether checking out a commit writes to a path that has a
 // repository: because the commit has something there, or a file at a directory
 // above it. A submodule can stay a submodule.
-func inCommit(dir, commit, path string, submodule bool) bool {
+func (t tools) inCommit(dir, commit, path string, submodule bool) bool {
 	parts := strings.Split(path, "/")
 	for i := range parts {
 		// Format: mode, type, object, tab, path.
-		entry, err := output(dir, "git", "ls-tree", commit, "--", "./"+strings.Join(parts[:i+1], "/"))
+		entry, err := t.text(dir, "git", "ls-tree", commit, "--", "./"+strings.Join(parts[:i+1], "/"))
 		fields := strings.Fields(entry)
 		if err != nil || len(fields) < 2 {
 			return false // The commit of a submodule may not be here yet.
