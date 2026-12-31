@@ -1,0 +1,8 @@
+[[step]]
+name = "Vet"
+run = ["go", "vet", "./..."]
+
+[[step]]
+name = "Tests"
+run = ["go", "test", "-count=1", "./..."]
+timeout = 300
