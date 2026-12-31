@@ -582,7 +582,7 @@ func TestSignoffRefused(t *testing.T) {
 	stepA := func(script string) func(*signoffFixture) {
 		return func(f *signoffFixture) { f.setenv("STEP_A", script) }
 	}
-	// Without a reflog, only the check after each step can see a move.
+	const moveAndRestore = "git checkout -q --detach HEAD~ && git checkout -q main"
 	noReflog := func(f *signoffFixture) {
 		f.git("config", "core.logAllRefUpdates", "false")
 		must(f.t, os.RemoveAll(filepath.Join(f.repo, ".git", "logs")))
@@ -605,12 +605,38 @@ func TestSignoffRefused(t *testing.T) {
 			want:  "the working tree had uncommitted changes after a step",
 		},
 		"HEAD moved and restored by steps": {
-			setup: []func(*signoffFixture){noReflog, stepA("git checkout -q --detach HEAD~"), stepB("git checkout -q main")},
+			setup: []func(*signoffFixture){stepA("git checkout -q --detach HEAD~"), stepB("git checkout -q main")},
 			want:  "HEAD moved during the run",
 		},
 		"HEAD moved and restored within a step": {
-			setup: []func(*signoffFixture){stepA("git checkout -q --detach HEAD~ && git checkout -q main")},
+			setup: []func(*signoffFixture){stepA(moveAndRestore)},
 			want:  "HEAD moved during the run",
+		},
+		"HEAD moved and restored without a reflog": {
+			setup: []func(*signoffFixture){noReflog, stepA(moveAndRestore)},
+			want:  "the reflog of HEAD is missing",
+		},
+		"HEAD moved and restored with the reflog disabled later": {
+			setup: []func(*signoffFixture){
+				func(f *signoffFixture) { f.git("config", "core.logAllRefUpdates", "false") },
+				stepA(moveAndRestore),
+			},
+			want: "HEAD moved during the run",
+		},
+		"reflog emptied and refilled by step": {
+			setup: []func(*signoffFixture){stepA("git reflog expire --expire=all HEAD && " + moveAndRestore)},
+			want:  "the reflog of HEAD is missing, empty, or incomplete",
+		},
+		"reflog emptied before the run": {
+			setup: []func(*signoffFixture){
+				func(f *signoffFixture) { f.git("reflog", "expire", "--expire=all", "HEAD") },
+				stepA(moveAndRestore),
+			},
+			want: "the reflog of HEAD is missing, empty, or incomplete",
+		},
+		"reflog emptied by step": {
+			setup: []func(*signoffFixture){stepA(moveAndRestore + " && git reflog expire --expire=all HEAD")},
+			want:  "the reflog of HEAD is missing, empty, or incomplete",
 		},
 		"moved HEAD": {
 			setup: []func(*signoffFixture){stepB("git -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m Move")},

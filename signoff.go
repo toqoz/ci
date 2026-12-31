@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -11,9 +13,12 @@ import (
 type worktree struct {
 	head  string
 	dirty bool
-	// reflog lists the commits that HEAD pointed to, newest first.
+	// reflog has one line for each move of HEAD, newest first. A line starts
+	// with the commit that HEAD moved to.
 	reflog []string
 }
+
+var errNoReflog = errors.New("the reflog of HEAD is missing, empty, or incomplete, so ci cannot tell whether HEAD moved during a step")
 
 func readWorktree(dir string) (worktree, error) {
 	head, err := output(dir, "git", "rev-parse", "HEAD")
@@ -25,23 +30,49 @@ func readWorktree(dir string) (worktree, error) {
 	if err != nil {
 		return worktree{}, err
 	}
-	reflog, err := output(dir, "git", "reflog", "show", "--format=%H", "HEAD")
+	// Git appends to an existing reflog even if core.logAllRefUpdates is false,
+	// so this check is more precise than reading the setting.
+	if _, err := output(dir, "git", "reflog", "exists", "HEAD"); err != nil {
+		return worktree{}, errNoReflog
+	}
+	// If the reflog of HEAD is empty, git shows the one of the branch instead.
+	// Only the size of the file tells them apart. The reftable format has no
+	// such file.
+	path, err := output(dir, "git", "rev-parse", "--git-path", "logs/HEAD")
 	if err != nil {
 		return worktree{}, err
 	}
-	return worktree{head: head, dirty: changes != "", reflog: strings.Fields(reflog)}, nil
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	if info, err := os.Stat(path); err == nil && info.Size() == 0 {
+		return worktree{}, errNoReflog
+	}
+	reflog, err := output(dir, "git", "reflog", "show",
+		"--no-show-signature", "--date=raw", "--format=%H %gD %gs", "HEAD")
+	if err != nil {
+		return worktree{}, err
+	}
+	return worktree{head: head, dirty: changes != "", reflog: strings.Split(reflog, "\n")}, nil
 }
 
-// movedSince reports whether HEAD pointed to another commit at any time since
-// start. The reflog shows moves that were undone before w was read.
-func (w worktree) movedSince(start worktree) bool {
+// checkHead returns an error unless HEAD pointed to the same commit all the
+// time since start. The reflog shows moves that were undone before w was read.
+func (w worktree) checkHead(start worktree) error {
+	errMoved := errors.New("HEAD moved during the run")
 	if w.head != start.head {
-		return true
+		return errMoved
 	}
-	added := max(0, len(w.reflog)-len(start.reflog))
-	return slices.ContainsFunc(w.reflog[:added], func(commit string) bool {
-		return commit != start.head
-	})
+	added := len(w.reflog) - len(start.reflog)
+	if added < 0 || !slices.Equal(w.reflog[added:], start.reflog) {
+		return errNoReflog
+	}
+	for _, line := range w.reflog[:added] {
+		if !strings.HasPrefix(line, start.head+" ") {
+			return errMoved
+		}
+	}
+	return nil
 }
 
 // guard watches whether every step runs against the same clean commit.
@@ -68,14 +99,13 @@ func (g *guard) check() {
 		return
 	}
 	now, err := readWorktree(g.dir)
-	switch {
-	case err != nil:
-		g.err = err
-	case now.movedSince(g.start):
-		g.err = errors.New("HEAD moved during the run")
-	case now.dirty:
-		g.err = errors.New("the working tree had uncommitted changes after a step")
+	if err == nil {
+		err = now.checkHead(g.start)
 	}
+	if err == nil && now.dirty {
+		err = errors.New("the working tree had uncommitted changes after a step")
+	}
+	g.err = err
 }
 
 var errNotPushed = errors.New("HEAD is not pushed to the GitHub repository")

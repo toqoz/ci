@@ -141,6 +141,7 @@ The status is named `signoff` unless you change `context`.
 - You selected only some of the steps.
 - The working tree had uncommitted or untracked files before the run or after any step. Ignored files do not count.
 - `HEAD` pointed to another commit at any time during the run, even if it moved back.
+- The reflog of `HEAD` is missing or empty, or it lost entries during the run. `ci` needs it to see a move that is undone within one step. Git creates this reflog unless `core.logAllRefUpdates` is `false`.
 - The GitHub repository does not have the commit. `ci` asks GitHub, in the same repository that receives the status.
 
 With `--signoff`, each of these makes `ci` exit with 1.
