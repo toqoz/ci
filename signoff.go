@@ -78,16 +78,17 @@ func (g *guard) check() {
 	}
 }
 
-// checkPushed returns an error unless a remote-tracking branch contains sha.
+var errNotPushed = errors.New("HEAD is not pushed to the GitHub repository")
+
+// checkPushed asks GitHub for the commit in the repository that receives the
+// status. Local remote-tracking branches can be stale or belong to another
+// remote. It returns errNotPushed if the repository does not have the commit.
 func checkPushed(dir, sha string) error {
-	refs, err := output(dir, "git", "for-each-ref", "--count=1", "--contains", sha, "refs/remotes")
-	if err != nil {
-		return err
+	_, err := output(dir, "gh", "api", "--silent", "repos/{owner}/{repo}/commits/"+sha)
+	if err != nil && strings.Contains(err.Error(), "(HTTP 422)") {
+		return errNotPushed
 	}
-	if refs == "" {
-		return errors.New("HEAD is not pushed")
-	}
-	return nil
+	return err
 }
 
 func postSignoff(dir, sha, context, description string) error {

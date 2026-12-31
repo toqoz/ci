@@ -444,12 +444,26 @@ name = "B"
 run = 'eval "$STEP_B"'
 `
 
+// fakeGH answers commit requests from the repository in GH_ORIGIN and records
+// the arguments of status requests. A request that matches GH_FAIL fails.
 const fakeGH = `#!/bin/sh
-printf '%s\n' "$@" > "$GH_LOG"
-if [ -n "$GH_ERROR" ]; then
-	echo "$GH_ERROR" >&2
+case "$*" in
+*"$GH_FAIL"*)
+	echo "gh: Not Found (HTTP 404)" >&2
 	exit 1
-fi
+	;;
+*/statuses/*)
+	printf '%s\n' "$@" > "$GH_LOG"
+	;;
+*/commits/*)
+	for sha; do :; done # The path is the last argument.
+	sha=${sha##*/}
+	if ! git -C "$GH_ORIGIN" cat-file -e "$sha" 2>/dev/null; then
+		echo "gh: No commit found for SHA: $sha (HTTP 422)" >&2
+		exit 1
+	fi
+	;;
+esac
 `
 
 type signoffFixture struct {
@@ -467,11 +481,12 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	must(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o755))
 	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f.setenv("GH_LOG", f.log)
-	f.setenv("GH_ERROR", "")
+	f.setenv("GH_FAIL", "no request")
 	f.setenv("STEP_A", "true")
 	f.setenv("STEP_B", "true")
 
 	origin := filepath.Join(bin, "origin.git")
+	f.setenv("GH_ORIGIN", origin)
 	f.git("init", "-q", "--bare", origin)
 	f.git("remote", "add", "origin", origin)
 	f.git("add", "ci.toml")
@@ -481,7 +496,7 @@ func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	return f
 }
 
-// request returns the arguments that gh received, or nil.
+// request returns the arguments of the status request, or nil.
 func (f *signoffFixture) request() []string {
 	data, err := os.ReadFile(f.log)
 	if err != nil {
@@ -572,6 +587,23 @@ func TestSignoffRefused(t *testing.T) {
 			setup: []func(*signoffFixture){func(f *signoffFixture) { f.git("commit", "-q", "--allow-empty", "-m", "Local") }},
 			want:  "HEAD is not pushed",
 		},
+		"stale remote-tracking branch": {
+			setup: []func(*signoffFixture){func(f *signoffFixture) {
+				f.git("commit", "-q", "--allow-empty", "-m", "Local")
+				f.git("update-ref", "refs/remotes/origin/main", "HEAD")
+			}},
+			want: "HEAD is not pushed",
+		},
+		"HEAD pushed to another remote": {
+			setup: []func(*signoffFixture){func(f *signoffFixture) {
+				other := filepath.Join(f.t.TempDir(), "other.git")
+				f.git("init", "-q", "--bare", other)
+				f.git("remote", "add", "other", other)
+				f.git("commit", "-q", "--allow-empty", "-m", "Local")
+				f.git("push", "-q", "other", "main")
+			}},
+			want: "HEAD is not pushed",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSignoffFixture(t, signoffSteps)
@@ -596,11 +628,14 @@ func TestSignoffRefusedFromConfigIsNotAnError(t *testing.T) {
 }
 
 func TestSignoffRequestFails(t *testing.T) {
-	for _, args := range [][]string{{"--signoff"}, nil} {
-		f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
-		f.setenv("GH_ERROR", "gh: Not Found (HTTP 404)")
-		got := f.ci(args...)
-		assert.OK(t, got.code == 1)
-		assert.OK(t, got.stderr == "ci: signoff failed: gh: Not Found (HTTP 404)\n")
+	for _, request := range []string{"/commits/", "/statuses/"} {
+		for _, args := range [][]string{{"--signoff"}, nil} {
+			f := newSignoffFixture(t, signoffSteps+"[signoff]\nenabled = true\n")
+			f.setenv("GH_FAIL", request)
+			got := f.ci(args...)
+			assert.OK(t, got.code == 1)
+			assert.OK(t, got.stderr == "ci: signoff failed: gh: Not Found (HTTP 404)\n")
+			assert.OK(t, f.request() == nil)
+		}
 	}
 }
