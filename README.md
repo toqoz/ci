@@ -15,11 +15,22 @@ Unlike `bin/ci`, it reads a TOML file and does not depend on a language or frame
 
 ## Install
 
-`ci` runs on macOS and Linux. To install it, you need Go 1.25 or later:
+`ci` runs on macOS and Linux.
+
+With Go 1.25 or later:
 
 ```sh
 go install github.com/toqoz/ci@latest
 ```
+
+With Nix, install it or run it once:
+
+```sh
+nix profile install github:toqoz/ci
+nix run github:toqoz/ci
+```
+
+To use it in another flake, add `github:toqoz/ci` as an input and take `packages.<system>.default`.
 
 To build it from a clone instead, run `go build` in the clone. This creates an executable named `ci`.
 
@@ -154,6 +165,14 @@ The tests use [gopwt](https://github.com/toqoz/gopwt), which prints the values i
 ```sh
 go tool gopwt test ./...
 ```
+
+`nix develop` opens a shell with Go.
+
+After you change `go.mod` or `go.sum`, update `vendorHash` in `flake.nix`:
+
+1. Set `vendorHash` to `""`.
+2. Run `nix build`. It fails and prints the correct hash after `got:`.
+3. Set `vendorHash` to that hash, and run `nix build` again.
 
 To run every step in this repository's own `ci.toml`:
 
