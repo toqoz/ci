@@ -61,6 +61,11 @@ type (
 	toggle bool
 )
 
+// matches reports whether two names are the same, ignoring case.
+func (t text) matches(other text) bool {
+	return strings.EqualFold(string(t), string(other))
+}
+
 func (t *text) UnmarshalYAML(node *yaml.Node) error {
 	return decodeScalar(node, (*string)(t), "a string", "!!str")
 }
@@ -264,17 +269,15 @@ func (c *config) validate() error {
 	if c.Signoff.Context == "" {
 		return errors.New("signoff: context must not be empty")
 	}
-	// The keys are in lower case, because names ignore case.
-	groups, steps := map[string]bool{}, map[string]bool{}
+	var groups, steps []text
 	for i, g := range c.Groups {
-		name := strings.ToLower(string(g.Name))
-		if strings.TrimSpace(name) == "" {
+		if strings.TrimSpace(string(g.Name)) == "" {
 			return fmt.Errorf("group %d: name is required", i+1)
 		}
-		if groups[name] {
+		if slices.ContainsFunc(groups, g.Name.matches) {
 			return fmt.Errorf("group %q: another group has the same name", g.Name)
 		}
-		groups[name] = true
+		groups = append(groups, g.Name)
 		if g.limit() < 1 {
 			return fmt.Errorf("group %q: parallel must be at least 1", g.Name)
 		}
@@ -282,14 +285,13 @@ func (c *config) validate() error {
 			return fmt.Errorf("group %q: at least one step is required", g.Name)
 		}
 		for j, s := range g.Steps {
-			name := strings.ToLower(string(s.Name))
-			if strings.TrimSpace(name) == "" {
+			if strings.TrimSpace(string(s.Name)) == "" {
 				return fmt.Errorf("group %q: step %d: name is required", g.Name, j+1)
 			}
-			if steps[name] {
+			if slices.ContainsFunc(steps, s.Name.matches) {
 				return fmt.Errorf("step %q: another step has the same name", s.Name)
 			}
-			steps[name] = true
+			steps = append(steps, s.Name)
 			if s.Run.empty() {
 				return fmt.Errorf("step %q: run is required", s.Name)
 			}
@@ -318,7 +320,7 @@ func selectSteps(groups []group, groupNames, stepNames []string) ([]group, error
 	match := func(name text, wanted []string, found []bool) bool {
 		matched := false
 		for i, want := range wanted {
-			if strings.EqualFold(string(name), want) {
+			if name.matches(text(want)) {
 				found[i], matched = true, true
 			}
 		}

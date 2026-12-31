@@ -563,6 +563,26 @@ func TestInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestDuplicateNamesMatchLikeFilters(t *testing.T) {
+	// These are forms of the same letter, but their lower case differs.
+	const a, b = "Σ", "ς"
+	f := newFixture(t, oneStep(a, "run: ls"))
+	got := f.ci("--list", "--step", b)
+	assert.OK(t, got.code == 0)
+
+	f.write("ci.yaml", oneStep(a, "run: ls")+"      - {name: "+b+", run: ls}\n")
+	got = f.ci("--list")
+	assert.OK(t, got.code == 2)
+	assert.OK(t, strings.Contains(got.stderr, `step "ς": another step has the same name`))
+
+	f.write("ci.yaml", "groups:\n"+
+		"  - {name: "+a+", steps: [{name: A, run: ls}]}\n"+
+		"  - {name: "+b+", steps: [{name: B, run: ls}]}\n")
+	got = f.ci("--list")
+	assert.OK(t, got.code == 2)
+	assert.OK(t, strings.Contains(got.stderr, `group "ς": another group has the same name`))
+}
+
 func TestDecodesConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ci.yaml")
 	must(t, os.WriteFile(path, []byte(`
