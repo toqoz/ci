@@ -231,7 +231,7 @@ func decode(data []byte, c *config) error {
 	} else if err != io.EOF {
 		return err
 	}
-	if err := rejectNull(&root); err != nil {
+	if err := checkNodes(&root); err != nil {
 		return err
 	}
 
@@ -248,14 +248,29 @@ func decode(data []byte, c *config) error {
 	return err
 }
 
-// rejectNull returns an error if a key has no value. The library would treat
-// the key as absent.
-func rejectNull(node *yaml.Node) error {
-	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null" {
+// checkNodes returns an error for what the library accepts silently. It treats
+// a key without a value as absent, and it ignores explicit tags on lists and
+// mappings. The types of the config check the tags of other values.
+func checkNodes(node *yaml.Node) error {
+	tag := node.ShortTag()
+	switch {
+	case node.Kind == yaml.ScalarNode && tag == "!!null":
 		return fmt.Errorf("line %d: a value is missing or null", node.Line)
+	case node.Kind == yaml.SequenceNode && tag != "!!seq":
+		return fmt.Errorf("line %d: a list cannot have the tag %s", node.Line, tag)
+	case node.Kind == yaml.MappingNode && tag != "!!map":
+		return fmt.Errorf("line %d: a mapping cannot have the tag %s", node.Line, tag)
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if tag := key.ShortTag(); tag != "!!str" && tag != "!!merge" && tag != "!!null" {
+				return fmt.Errorf("line %d: a key must be a string", key.Line)
+			}
+		}
 	}
 	for _, child := range node.Content {
-		if err := rejectNull(child); err != nil {
+		if err := checkNodes(child); err != nil {
 			return err
 		}
 	}
