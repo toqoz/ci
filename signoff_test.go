@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -232,6 +234,8 @@ func TestResumedSignoffKeepsNewerStatuses(t *testing.T) {
 		"later plan": {&runRecord{State: running, Commit: sha, Plan: &signoffPlan{
 			Pending: []commitStatus{status(repo, "server", "success")},
 		}}, append(slices.Clone(onlyWeb), "signoff/server")},
+		// GitHub ignores case in both names.
+		"later status in another case": {later(sha, status("Octo/Repo", "SERVER", "success")), onlyWeb},
 		// This run sets its statuses afterwards, unless someone cancels it.
 		"later run in the queue":   {&runRecord{State: queued, Commit: sha}, both},
 		"other commit":             {later(strings.Repeat("2", 40), status(repo, "server", "success")), both},
@@ -264,4 +268,32 @@ func TestResumedSignoffKeepsNewerStatuses(t *testing.T) {
 			assert.OK(t, slices.Equal(r.Problems, []string{`no signoff for "server": run 2 has a newer result`}))
 		})
 	}
+}
+
+func TestResumedSignoffLeavesNoProcesses(t *testing.T) {
+	f := newSignoffFixture(t, signoffSteps)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	f.setenv("GH_POST_HOOK", "sleep 60 >/dev/null 2>&1 & echo $! > '"+pidFile+"'; ps -o pgid= -p $! >> '"+pidFile+"'")
+	must(t, os.MkdirAll(filepath.Join(f.store.dir, "runs"), 0o700))
+	r := &runRecord{State: running, Plan: &signoffPlan{Pending: []commitStatus{{Repo: "octo/repo", Context: "signoff/web", State: "success"}}}}
+	must(t, f.store.add(r, f.env))
+	must(t, f.store.recover())
+	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/web"}))
+	data, err := os.ReadFile(pidFile)
+	must(t, err)
+	// The process that gh has left, and the guard of its group.
+	pids := strings.Fields(string(data))
+	assert.Require(t, len(pids) == 2)
+	for _, field := range pids {
+		pid, err := strconv.Atoi(field)
+		must(t, err)
+		ended := gone(pid) // Much sooner than after the 60 seconds.
+		assert.OK(t, ended)
+		if !ended {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	r, err = f.store.load(1)
+	must(t, err)
+	assert.OK(t, *r.ExitCode == 0 && r.Groups == nil)
 }

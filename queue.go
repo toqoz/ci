@@ -165,6 +165,7 @@ func (s *store) recover() error {
 		r.stopGroups()
 		if r.Plan != nil {
 			code := s.resumeSignoff(r)
+			r.stopGroups() // gh can have left processes.
 			if err := s.locked(func() error { return s.end(r, code) }); err != nil {
 				return err
 			}
@@ -288,7 +289,7 @@ func (s *store) runTools(ctx context.Context, r *runRecord) (t tools, problems [
 	t.ctx = ctx
 	t.store = func(g processGroup) error {
 		r.Groups = append(withoutGone(r.Groups), g)
-		return s.save(r)
+		return s.saveProgress(r)
 	}
 	data, err := os.ReadFile(filepath.Join(s.runDir(r.ID), envName))
 	if err == nil {
@@ -347,7 +348,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 			}
 			r.Checks[i] = run.checks[i].record(r.Checks[i].Log, current)
 		}
-		saveErr = s.save(r)
+		saveErr = s.saveProgress(r)
 	}
 	run.run()
 	r.Seconds = run.elapsed.Seconds()
@@ -493,7 +494,7 @@ func (s *store) dropSuperseded(r *runRecord) error {
 			if later.Plan != nil {
 				statuses = append(statuses, later.Plan.Pending...)
 			}
-			if slices.ContainsFunc(statuses, func(s commitStatus) bool { return s.Repo == pending.Repo && s.Context == pending.Context }) {
+			if slices.ContainsFunc(statuses, pending.sameTarget) {
 				r.Problems = append(r.Problems, fmt.Sprintf("no signoff for %q: run %d has a newer result",
 					strings.TrimPrefix(pending.Context, "signoff/"), later.ID))
 				return true

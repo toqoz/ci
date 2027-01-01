@@ -297,7 +297,7 @@ The description names the failed steps and is at most 140 characters long. It co
 
 **An interrupted run sets no status at all**, even for checks that had already passed or failed. A run is interrupted by `ci cancel`, `ci daemon stop --force`, or `ci daemon restart --force`, or because the daemon received a signal or was killed, or the machine stopped. Such a run does not tell whether the commit is good.
 A run counts as interrupted only until all of its checks have finished and `ci` starts to set statuses. After that, its result is final. If the daemon is killed or the machine stops before all statuses are set, the next daemon sets the others, and the run ends with the result of its checks. GitHub can then show the same status twice in the history of the commit.
-The next daemon leaves out a status if a later run on this machine has already set a newer one for the same check, commit, and repository. It does not know about statuses that another machine or a person has set meanwhile, and replaces them.
+The next daemon leaves out a status if a later run on this machine has a newer result for the same check, commit, and repository. This is the case if that run has already set its status, or if its checks have finished and it was about to set the status when its daemon stopped. A later run that is still in the queue does not count. The daemon does not know about statuses that another machine or a person has set meanwhile, and replaces them.
 A run that could not start, for example because a submodule is missing, sets no status either.
 A status that an earlier run has set stays in these cases. Otherwise, the last run that sets it wins: a `failure` replaces a `success`, and the other way round.
 

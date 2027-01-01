@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -91,6 +93,12 @@ type commitStatus struct {
 	Context     string `json:"context"`
 	State       string `json:"state"`
 	Description string `json:"description"`
+}
+
+// sameTarget reports whether one of the statuses replaces the other on the same
+// commit. GitHub ignores case in both names.
+func (s commitStatus) sameTarget(other commitStatus) bool {
+	return strings.EqualFold(s.Repo, other.Repo) && strings.EqualFold(s.Context, other.Context)
 }
 
 type checkRecord struct {
@@ -227,20 +235,73 @@ func (s *store) all() ([]*runRecord, error) {
 	return runs, nil
 }
 
-// writeJSON replaces a file at once, so that readers never see a part of it.
-func writeJSON(path string, value any) error {
+// writeJSON replaces a file at once, so that readers never see a part of it. sync
+// writes a file or a directory to the disk. It makes sure that the file has its
+// content before it replaces the old one, and that the change itself lasts.
+func writeJSON(path string, value any, sync func(*os.File) error) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path+".new", append(data, '\n'), 0o600); err != nil {
+	file, err := os.OpenFile(path+".new", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(path+".new", path)
+	_, err = file.Write(append(data, '\n'))
+	if err == nil {
+		err = sync(file)
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path), sync)
 }
 
+func syncDirectory(path string, sync func(*os.File) error) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(sync(dir), dir.Close())
+}
+
+// syncFully waits until the data survives a power failure.
+func syncFully(file *os.File) error {
+	// On macOS, this also empties the cache of the disk, which takes some
+	// milliseconds. Not every file system supports that.
+	err := file.Sync()
+	if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTTY) {
+		return syncQuickly(file)
+	}
+	return err
+}
+
+// syncQuickly keeps the order of changes if the system crashes. On macOS, a
+// power failure can still undo the last ones.
+func syncQuickly(file *os.File) error {
+	for {
+		switch err := syscall.Fsync(int(file.Fd())); err {
+		case syscall.EINTR:
+		case syscall.ENOTSUP, syscall.EINVAL:
+			return nil // Some file systems cannot do this for directories.
+		default:
+			return err
+		}
+	}
+}
+
+// save stores a run so that it survives a power failure.
 func (s *store) save(r *runRecord) error {
-	return writeJSON(filepath.Join(s.runDir(r.ID), recordName), r)
+	return writeJSON(filepath.Join(s.runDir(r.ID), recordName), r, syncFully)
+}
+
+// saveProgress stores a change that happens often and that a later daemon does
+// not need after a power failure, such as the state of a step.
+func (s *store) saveProgress(r *runRecord) error {
+	return writeJSON(filepath.Join(s.runDir(r.ID), recordName), r, syncQuickly)
 }
 
 // add queues a run and sets its ID.
@@ -273,13 +334,16 @@ func (s *store) add(r *runRecord, env []string) error {
 			return err
 		}
 		defer os.RemoveAll(dir)
-		if err := writeJSON(filepath.Join(dir, envName), env); err != nil {
+		if err := writeJSON(filepath.Join(dir, envName), env, syncFully); err != nil {
 			return err
 		}
-		if err := writeJSON(filepath.Join(dir, recordName), r); err != nil {
+		if err := writeJSON(filepath.Join(dir, recordName), r, syncFully); err != nil {
 			return err
 		}
-		return os.Rename(dir, s.runDir(r.ID))
+		if err := os.Rename(dir, s.runDir(r.ID)); err != nil {
+			return err
+		}
+		return syncDirectory(filepath.Dir(dir), syncFully)
 	})
 }
 
