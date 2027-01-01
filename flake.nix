@@ -1,5 +1,5 @@
 {
-  description = "Run the checks in ci.yaml and sign off the commit";
+  description = "Queue the checks in ci.yaml and sign off the commit";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -37,7 +37,7 @@
         default = {
           type = "app";
           program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-          meta.description = "Run the checks in ci.yaml";
+          meta.description = "Queue the checks in ci.yaml";
         };
       });
 

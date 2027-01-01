@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +22,8 @@ const (
 	timedOut    status = "timeout"
 	interrupted status = "interrupted"
 	notRun      status = "not run"
+	// inProgress appears only in the record of a run that has not finished.
+	inProgress status = "running"
 )
 
 type result struct {
@@ -29,6 +31,8 @@ type result struct {
 	status  status
 	elapsed time.Duration
 	detail  string
+	// notStarted is true if the step failed because it could not start.
+	notStarted bool
 }
 
 func (r result) outcome() string {
@@ -68,8 +72,6 @@ type report struct {
 	elapsed time.Duration
 	// signal is the signal that stopped the run, or 0.
 	signal syscall.Signal
-	// writeErr is the error that kept ci from writing to stdout, or nil.
-	writeErr error
 }
 
 func (r report) countPassed() int {
@@ -86,56 +88,6 @@ func (r report) passed() bool {
 	return r.countPassed() == len(r.checks)
 }
 
-func (r report) print() error {
-	out := &stdout{}
-	fmt.Fprintln(out, "Summary")
-	const indent = "  " // Shows which steps belong to a check.
-	width := 0
-	for _, c := range r.checks {
-		width = max(width, len([]rune(c.check.Name.text)))
-		for _, s := range c.steps {
-			width = max(width, len([]rune(indent+s.step.Name)))
-		}
-	}
-	line := func(st status, name text, elapsed time.Duration, detail string) {
-		duration := "-"
-		if st != notRun {
-			duration = formatDuration(elapsed)
-		}
-		line := fmt.Sprintf("  %-11s  %-*s  %8s  %s", st, width, name, duration, detail)
-		fmt.Fprintln(out, strings.TrimRight(line, " "))
-	}
-	var failures []string
-	for _, c := range r.checks {
-		line(c.status(), c.check.Name.text, c.elapsed, "")
-		for _, s := range c.steps {
-			line(s.status, indent+s.step.Name, s.elapsed, s.detail)
-			if s.status == failed || s.status == timedOut {
-				failures = append(failures, fmt.Sprintf("%s / %s", c.check.Name.text, s.step.Name))
-			}
-		}
-	}
-	if len(failures) > 0 {
-		fmt.Fprintln(out, "Failed:", strings.Join(failures, ", "))
-	}
-	fmt.Fprintf(out, "%d/%d checks passed in %s\n", r.countPassed(), len(r.checks), formatDuration(r.elapsed))
-	return out.err
-}
-
-// stdout writes to os.Stdout until a write fails. It keeps the error.
-type stdout struct {
-	err error
-}
-
-func (s *stdout) Write(data []byte) (int, error) {
-	if s.err != nil {
-		return 0, s.err
-	}
-	n, err := os.Stdout.Write(data)
-	s.err = err
-	return n, err
-}
-
 func formatDuration(d time.Duration) string {
 	if d < time.Minute {
 		return fmt.Sprintf("%.2fs", d.Seconds())
@@ -147,30 +99,26 @@ func formatDuration(d time.Duration) string {
 // runner runs checks and collects the results.
 type runner struct {
 	dir      string
+	env      []string
+	launcher launcher
 	groups   map[text]group
 	failFast bool
-	signals  chan os.Signal
-	// watch compares the working tree with the start of the run. It runs only
-	// while no step is running.
-	watch func()
-	// abort is closed when --fail-fast or a failed write stops the run.
+	signals  <-chan os.Signal
+	// logs has the path of the log file of each check.
+	logs []string
+	// store stores a process group before a step starts in it.
+	store func(processGroup) error
+	// changed is called after a step or a check has started or finished.
+	changed func(active []*activeCheck)
+	// abort is closed when --fail-fast stops the run.
 	abort   chan struct{}
 	aborted bool
 	// report has every check and step from the start.
 	report
 }
 
-// runChecks runs the checks. A single check streams its output. Several checks
-// run in parallel, within the limits of their groups. It calls watch between
-// steps and after the last one, whenever no step is running.
-func runChecks(checks []check, groups map[text]group, dir string, failFast bool, watch func()) report {
-	r := &runner{dir: dir, groups: groups, failFast: failFast, watch: watch, signals: make(chan os.Signal, 2), abort: make(chan struct{})}
-	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
-		// Leave signals alone that the caller ignores, as nohup does.
-		if !signal.Ignored(sig) {
-			signal.Notify(r.signals, sig)
-		}
-	}
+func newRunner(checks []check, groups map[text]group, dir string, env []string) *runner {
+	r := &runner{dir: dir, env: env, groups: groups, abort: make(chan struct{})}
 	for _, c := range checks {
 		steps := make([]result, len(c.Steps))
 		for i, s := range c.Steps {
@@ -178,22 +126,7 @@ func runChecks(checks []check, groups map[text]group, dir string, failFast bool,
 		}
 		r.checks = append(r.checks, checkResult{check: c, steps: steps})
 	}
-
-	started := time.Now()
-	if len(checks) == 1 {
-		r.runSingle(&r.checks[0])
-	} else {
-		r.runParallel()
-	}
-	r.elapsed = time.Since(started)
-
-	// After Stop returns, signals have their default effect again. One that
-	// arrived just after the last step is still in the channel.
-	signal.Stop(r.signals)
-	if sig := pending(r.signals); sig != 0 {
-		r.signal = sig
-	}
-	return r.report
+	return r
 }
 
 // stopping reports whether no more steps may start.
@@ -201,23 +134,11 @@ func (r *runner) stopping() bool {
 	return r.signal != 0 || r.aborted
 }
 
-// fail records that a step failed. With --fail-fast, it stops the others.
+// fail records that a step failed. With --fail-fast, it stops the running steps
+// and keeps others from starting.
 func (r *runner) fail() {
-	if r.failFast {
-		r.stop()
-	}
-}
-
-// failWrite records that ci cannot write to stdout and stops the run.
-func (r *runner) failWrite(err error) {
-	r.writeErr = err
-	r.stop()
-}
-
-// stop stops the running steps and keeps others from starting.
-func (r *runner) stop() {
 	// If a signal is already stopping the steps, leave them their grace period.
-	if !r.stopping() {
+	if r.failFast && !r.stopping() {
 		r.aborted = true
 		close(r.abort)
 	}
@@ -232,37 +153,6 @@ func (c *checkResult) header(i int) string {
 func (c *checkResult) footer(i int) string {
 	res := c.steps[i]
 	return fmt.Sprintf("<== %s in %s\n\n", res.outcome(), formatDuration(res.elapsed))
-}
-
-// runSingle runs the steps of the only check. Their output goes directly to the
-// output of ci.
-func (r *runner) runSingle(c *checkResult) {
-	started := time.Now()
-	for i := range c.steps {
-		// A signal may have arrived while no step was running.
-		if r.signal == 0 {
-			r.signal = pending(r.signals)
-		}
-		if r.stopping() {
-			return
-		}
-		if _, err := fmt.Print(c.header(i)); err != nil {
-			r.failWrite(err)
-			return
-		}
-		// Printing can take any amount of time, so check on both sides of it.
-		r.watch()
-		p := startStep(c.steps[i].step, r.dir, os.Stdout, os.Stderr)
-		c.steps[i], r.signal = p.wait(r.signals, nil, func() {})
-		c.elapsed = time.Since(started)
-		r.watch()
-		if c.steps[i].status != passed {
-			r.fail()
-		}
-		if _, err := fmt.Print(c.footer(i)); err != nil {
-			r.failWrite(err)
-		}
-	}
 }
 
 // pending returns a signal that is already in the channel, or 0.
@@ -281,21 +171,29 @@ type process struct {
 	started time.Time
 	cmd     *exec.Cmd
 	exited  chan struct{}
+	group   processGroup
 	// err is the reason why the step could not start.
 	err error
 }
 
 // startStep starts a step. If that fails, wait returns the failure.
-func startStep(s step, dir string, stdout, stderr *os.File) *process {
+func startStep(s step, dir string, env []string, launcher launcher, output *os.File, store func(processGroup) error) *process {
 	p := &process{step: s, started: time.Now(), exited: make(chan struct{})}
-	if p.cmd, p.err = newCommand(s, dir); p.err != nil {
+	if p.cmd, p.err = newCommand(s, dir, env); p.err != nil {
 		return p
 	}
-	// These are files, so Wait does not wait for background processes that
-	// keep them open.
-	p.cmd.Stdout = stdout
-	p.cmd.Stderr = stderr
-	if p.err = p.cmd.Start(); p.err != nil {
+	// This is a file, so Wait does not wait for background processes that keep
+	// it open. Using it for both keeps the writes in order.
+	p.cmd.Stdout = output
+	p.cmd.Stderr = output
+	if p.group, p.err = startGroup(store); p.err != nil {
+		return p
+	}
+	// A timeout can stop everything in the group. The daemon has no terminal, so
+	// stdin stays empty, and it forwards the signals it receives.
+	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: p.group.ID}
+	if p.err = launcher.start(p.cmd); p.err != nil {
+		p.group.release()
 		return p
 	}
 	go func() {
@@ -305,7 +203,7 @@ func startStep(s step, dir string, stdout, stderr *os.File) *process {
 	return p
 }
 
-func newCommand(s step, dir string) (*exec.Cmd, error) {
+func newCommand(s step, dir string, env []string) (*exec.Cmd, error) {
 	argv := s.Run.argv()
 	cwd, err := filepath.EvalSymlinks(joinPath(dir, string(s.Cwd)))
 	if err != nil {
@@ -313,21 +211,17 @@ func newCommand(s step, dir string) (*exec.Cmd, error) {
 	}
 	searchPath, ok := s.Env["PATH"]
 	if !ok {
-		searchPath = text(os.Getenv("PATH"))
+		searchPath = text(getenv(env, "PATH"))
 	}
 	program, err := findProgram(argv[0], string(searchPath), cwd)
 	if err != nil {
 		return nil, err
 	}
 	cmd := &exec.Cmd{Path: program, Args: argv, Dir: cwd}
-	cmd.Env = cmd.Environ()
+	cmd.Env = append(slices.Clip(env), "PWD="+cwd)
 	for key, value := range s.Env {
 		cmd.Env = append(cmd.Env, string(key+"="+value))
 	}
-	// Each step gets its own session so that a timeout can stop everything
-	// it started. The session has no terminal, so stdin stays empty, and ci
-	// forwards the signals it receives.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd, nil
 }
 
@@ -339,7 +233,9 @@ func (p *process) wait(signals <-chan os.Signal, abort <-chan struct{}, onTimeou
 		return result{step: p.step, status: st, elapsed: time.Since(p.started), detail: detail}
 	}
 	if p.err != nil {
-		return finish(failed, p.err.Error()), 0
+		res := finish(failed, p.err.Error())
+		res.notStarted = true
+		return res, 0
 	}
 
 	var expired <-chan time.Time
@@ -354,19 +250,20 @@ func (p *process) wait(signals <-chan os.Signal, abort <-chan struct{}, onTimeou
 		return finish(failed, describeExit(p.cmd.ProcessState)), 0
 	case <-expired:
 		onTimeout()
-		sig := stopGroup(p.cmd.Process.Pid, syscall.SIGTERM, p.exited, signals)
+		sig := p.stop(syscall.SIGTERM, signals)
 		return finish(timedOut, "after "+p.step.Timeout.label), sig
 	case <-abort:
-		sig := stopGroup(p.cmd.Process.Pid, syscall.SIGTERM, p.exited, signals)
+		sig := p.stop(syscall.SIGTERM, signals)
 		return finish(interrupted, ""), sig
 	case sig := <-signals:
-		stopGroup(p.cmd.Process.Pid, sig.(syscall.Signal), p.exited, signals)
+		p.stop(sig.(syscall.Signal), signals)
 		return finish(interrupted, ""), sig.(syscall.Signal)
 	}
 }
 
 // findProgram looks for name in searchPath, the PATH that the step receives.
-// exec.Command would use the PATH of ci instead. Relative entries start at cwd.
+// exec.Command would use the PATH of the daemon instead. Relative entries start
+// at cwd.
 func findProgram(name, searchPath, cwd string) (string, error) {
 	if strings.Contains(name, "/") {
 		return name, nil
@@ -379,26 +276,27 @@ func findProgram(name, searchPath, cwd string) (string, error) {
 	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 }
 
-// stopGroup sends sig to a process group and waits for all of it to exit.
-// It kills what is left after stopGrace, or as soon as ci receives another
-// signal, which it returns.
-func stopGroup(pgid int, sig syscall.Signal, exited <-chan struct{}, signals <-chan os.Signal) syscall.Signal {
+// stop sends sig to the process group of the step and waits until only the guard
+// is left. It kills what is left after stopGrace, or as soon as the daemon
+// receives another signal, which it returns.
+func (p *process) stop(sig syscall.Signal, signals <-chan os.Signal) syscall.Signal {
 	var second syscall.Signal
-	syscall.Kill(-pgid, sig)
+	p.group.signal(sig)
 	grace := time.After(stopGrace)
 	poll := time.NewTicker(20 * time.Millisecond)
 	defer poll.Stop()
 
-	leader := exited
-	// Kill fails once the group is empty. On macOS it also fails when only
-	// zombies are left.
-	for syscall.Kill(-pgid, 0) == nil {
+	leader := p.exited
+	for {
+		if state, err := p.group.inspect(); err == nil && (state == groupGone || state == groupIdle) {
+			break
+		}
 		select {
 		case <-leader:
 			leader = nil
 			if sig != syscall.SIGTERM {
 				// Shells start background jobs with SIGINT ignored.
-				syscall.Kill(-pgid, syscall.SIGTERM)
+				p.group.signal(syscall.SIGTERM)
 			}
 			continue
 		case <-poll.C:
@@ -407,10 +305,11 @@ func stopGroup(pgid int, sig syscall.Signal, exited <-chan struct{}, signals <-c
 			second = s.(syscall.Signal)
 		case <-grace:
 		}
-		syscall.Kill(-pgid, syscall.SIGKILL)
+		p.group.signal(syscall.SIGKILL)
+		p.cmd.Process.Kill() // In case the guard is gone.
 		break
 	}
-	<-exited
+	<-p.exited
 	return second
 }
 

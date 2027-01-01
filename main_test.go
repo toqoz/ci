@@ -20,7 +20,8 @@ import (
 
 // TestMain lets the tests run this binary as ci.
 func TestMain(m *testing.M) {
-	if os.Getenv("CI_TEST_RUN_MAIN") != "" {
+	// A daemon starts without environment variables.
+	if os.Getenv("CI_TEST_RUN_MAIN") != "" || len(os.Args) > 1 && slices.Contains([]string{daemonCommand, launchCommand}, os.Args[1]) {
 		main()
 	}
 	os.Exit(m.Run())
@@ -30,6 +31,10 @@ type fixture struct {
 	t    *testing.T
 	repo string
 	env  []string
+	// exe is the program to run as ci. The default is this one.
+	exe string
+	// store is the state directory of the test.
+	store *store
 }
 
 type outcome struct {
@@ -49,11 +54,143 @@ func newFixture(t *testing.T, config string) *fixture {
 		}
 	}
 	f.setenv("CI_TEST_RUN_MAIN", "1")
+	// With -race, every process would otherwise sleep for a second at its end.
+	f.setenv("GORACE", "atexit_sleep_ms=0")
 	f.setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	f.setenv("GIT_CONFIG_NOSYSTEM", "1")
 	f.git("init", "-q", "-b", "main")
 	f.write("ci.yaml", config)
+	f.commit()
+	f.useState(t.TempDir())
 	return f
+}
+
+// useState sets the state directory. At the end of the test, it stops the
+// daemon.
+func (f *fixture) useState(dir string) {
+	f.setenv("XDG_STATE_HOME", dir)
+	f.store = &store{dir: filepath.Join(dir, "ci")}
+	f.t.Cleanup(func() {
+		// Without the queue, a signal does not make it start another one.
+		runs, _ := f.store.all()
+		for _, r := range slices.Backward(runs) {
+			if r.State == queued {
+				f.ci("cancel", strconv.Itoa(r.ID))
+			}
+		}
+		assert.OK(f.t, eventually(func() bool {
+			// The PID is 0 while a daemon starts. That would mean this process group.
+			if pid := f.daemonPID(); pid > 1 && f.daemonActive() {
+				syscall.Kill(pid, syscall.SIGTERM)
+			}
+			// A successor has the first lock until it has the second one.
+			return !f.locked(startLockName) && !f.locked(lockName)
+		}))
+	})
+}
+
+func (f *fixture) daemonActive() bool {
+	return f.locked(lockName)
+}
+
+// locked reports whether a process has locked a file in the state directory.
+func (f *fixture) locked(name string) bool {
+	path := filepath.Join(f.store.dir, name)
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	lock, err := lockFile(path)
+	must(f.t, err)
+	if lock == nil {
+		return true
+	}
+	lock.Close()
+	return false
+}
+
+// daemonPID returns the process ID of the daemon, or 0 while it starts.
+func (f *fixture) daemonPID() int {
+	data, _ := os.ReadFile(filepath.Join(f.store.dir, lockName))
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	return pid
+}
+
+// killDaemon kills the daemon without a chance to clean up.
+func (f *fixture) killDaemon() {
+	f.t.Helper()
+	pid := f.daemonPID()
+	assert.Require(f.t, pid > 1)
+	must(f.t, syscall.Kill(pid, syscall.SIGKILL))
+	assert.Require(f.t, eventually(func() bool { return !f.daemonActive() }))
+}
+
+func output(dir, name string, args ...string) (string, error) {
+	return clientTools().text(dir, name, args...)
+}
+
+// commit commits everything in the working tree.
+func (f *fixture) commit() {
+	f.t.Helper()
+	f.git("add", "-A")
+	f.git("commit", "-q", "--allow-empty", "-m", "Change")
+}
+
+// tree returns the managed working tree of the repository.
+func (f *fixture) tree() string {
+	f.t.Helper()
+	gitDir, err := clientTools().commonGitDir(f.repo)
+	must(f.t, err)
+	return f.store.worktreePath(gitDir)
+}
+
+func (f *fixture) exists(name string) bool {
+	_, err := os.Stat(filepath.Join(f.tree(), name))
+	return err == nil
+}
+
+// touch creates a file for which a step waits.
+func (f *fixture) touch(name string) {
+	f.t.Helper()
+	must(f.t, os.WriteFile(filepath.Join(f.tree(), name), nil, 0o644))
+}
+
+// enqueue queues a run and returns its ID.
+func (f *fixture) enqueue(args ...string) string {
+	f.t.Helper()
+	got := f.ci(args...)
+	if got.code != 0 {
+		f.t.Fatalf("ci %v: %+v", args, got)
+	}
+	return f.queuedID(got)
+}
+
+// queuedID returns the ID from the output of a command that queued a run.
+func (f *fixture) queuedID(got outcome) string {
+	f.t.Helper()
+	match := regexp.MustCompile(`\Arun (\d+) queued\n\z`).FindStringSubmatch(got.stdout)
+	if match == nil {
+		f.t.Fatalf("unexpected output: %+v", got)
+	}
+	return match[1]
+}
+
+// run commits all changes, queues a run, and waits for it. The result is that
+// of ci wait, with the logs before the summary and the messages of both
+// commands.
+func (f *fixture) run(args ...string) outcome {
+	f.t.Helper()
+	if f.git("status", "--porcelain") != "" {
+		f.commit()
+	}
+	queued := f.ci(args...)
+	if queued.code != 0 {
+		return queued
+	}
+	id := f.queuedID(queued)
+	got := f.ci("wait", id)
+	got.stdout = f.ci("logs", id).stdout + got.stdout
+	got.stderr = queued.stderr + got.stderr
+	return got
 }
 
 // oneStep returns a config with a single step. The lines of body are the keys
@@ -81,8 +218,12 @@ func (f *fixture) write(name, content string) {
 
 func (f *fixture) command(dir string, args ...string) (*exec.Cmd, *bytes.Buffer, *bytes.Buffer) {
 	f.t.Helper()
-	exe, err := os.Executable()
-	must(f.t, err)
+	exe := f.exe
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		must(f.t, err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Join(f.repo, dir)
@@ -126,7 +267,7 @@ func (f *fixture) git(args ...string) string {
 // pid reads a process ID that a step wrote to the file "pid".
 func (f *fixture) pid() int {
 	f.t.Helper()
-	data, err := os.ReadFile(filepath.Join(f.repo, "pid"))
+	data, err := os.ReadFile(filepath.Join(f.tree(), "pid"))
 	must(f.t, err)
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	must(f.t, err)
@@ -134,7 +275,8 @@ func (f *fixture) pid() int {
 }
 
 func eventually(condition func() bool) bool {
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+	// This is long, because the tests run in parallel.
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
 		if condition() {
 			return true
 		}
@@ -152,6 +294,7 @@ func matches(pattern, text string) bool {
 }
 
 func TestRunsStepsInOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -161,16 +304,17 @@ checks:
       - name: Two
         run: ["echo", "$HOME and *"]
 `)
-	got := f.ci("--no-signoff")
+	got := f.run("--no-signoff")
 	assert.OK(t, got.code == 0)
-	assert.OK(t, strings.HasPrefix(got.stdout, "==> [1/2] One\nfirst\n<== passed"))
+	assert.OK(t, strings.HasPrefix(got.stdout, "==> [1/2] One\nfirst\noops\n<== passed"))
 	assert.OK(t, strings.Contains(got.stdout, "\n==> [2/2] Two\n$HOME and *\n"))
-	assert.OK(t, got.stderr == "oops\n")
+	assert.OK(t, got.stderr == "")
 	assert.OK(t, matches(`^  passed +Main +\d+\.\d\ds\n  passed +One +\d+\.\d\ds\n  passed +Two +\d+\.\d\ds$`, got.stdout))
 	assert.OK(t, matches(`^1/1 checks passed in \d+\.\d\ds$`, got.stdout))
 }
 
 func TestContinuesAfterFailure(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -182,7 +326,7 @@ checks:
       - name: Good
         run: echo reached
 `)
-	got := f.ci()
+	got := f.run()
 	assert.OK(t, got.code == 1)
 	assert.OK(t, strings.Contains(got.stdout, "\nreached\n"))
 	assert.OK(t, matches(`^  failed +Bad .*  exit 7$`, got.stdout))
@@ -191,6 +335,7 @@ checks:
 }
 
 func TestFailFast(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -200,20 +345,22 @@ checks:
       - name: Later
         run: echo reached
 `)
-	got := f.ci("--fail-fast")
+	got := f.run("--fail-fast")
 	assert.OK(t, got.code == 1)
 	assert.OK(t, !strings.Contains(got.stdout, "reached"))
 	assert.OK(t, matches(`^  not run +Later +-$`, got.stdout))
 }
 
 func TestScriptStopsAtFirstFailingLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Script", "run: |\n  false\n  echo reached"))
-	got := f.ci()
+	got := f.run()
 	assert.OK(t, got.code == 1)
 	assert.OK(t, !strings.Contains(got.stdout, "reached"))
 }
 
 func TestStepThatCannotStartFails(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -226,12 +373,13 @@ checks:
       - name: Good
         run: 'true'
 `)
-	got := f.ci()
+	got := f.run()
 	assert.OK(t, got.code == 1)
 	assert.OK(t, strings.Contains(got.stdout, "Failed: Main / No command, Main / No directory\n0/1 checks passed"))
 }
 
 func TestCwdEnvAndStdin(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -245,10 +393,11 @@ checks:
         run: cat; echo "$(basename "$PWD") ${CI-unset}"
 `)
 	must(t, os.Mkdir(filepath.Join(f.repo, "sub"), 0o755))
-	got := f.ci()
+	f.write("sub/file", "")
+	got := f.run()
 	assert.OK(t, got.code == 0)
 	assert.OK(t, strings.Contains(got.stdout, "\nsub true\n"))
-	assert.OK(t, strings.Contains(got.stdout, "\nrepo unset\n"))
+	assert.OK(t, matches(`^repo-[0-9a-f]{12} unset$`, got.stdout))
 }
 
 func TestFindsProgramInStepPath(t *testing.T) {
@@ -276,7 +425,7 @@ checks:
 	must(t, os.WriteFile(filepath.Join(f.repo, "tools", "tool"), []byte("#!/bin/sh\necho \"step $1\"\n"), 0o755))
 	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	got := f.ci()
+	got := f.run()
 	assert.OK(t, got.code == 1)
 	assert.OK(t, strings.Contains(got.stdout, "] Step PATH\nstep a b\n"))
 	assert.OK(t, strings.Contains(got.stdout, "] Own PATH\nown\n"))
@@ -290,7 +439,7 @@ func TestStepPathsFollowSymlinks(t *testing.T) {
 	// the repository, which has a tool with the same name.
 	other := filepath.Join(f.repo, "..", "other")
 	must(t, os.MkdirAll(filepath.Join(other, "sub"), 0o755))
-	must(t, os.Symlink("../other/sub", filepath.Join(f.repo, "link")))
+	must(t, os.Symlink(filepath.Join(other, "sub"), filepath.Join(f.repo, "link")))
 	must(t, os.WriteFile(filepath.Join(other, "tool"), []byte("#!/bin/sh\necho right\n"), 0o755))
 	must(t, os.WriteFile(filepath.Join(f.repo, "tool"), []byte("#!/bin/sh\necho wrong\n"), 0o755))
 
@@ -303,45 +452,15 @@ func TestStepPathsFollowSymlinks(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f.write("ci.yaml", oneStep("Tool", step))
-			got := f.ci()
+			got := f.run()
 			assert.OK(t, got.code == 0)
 			assert.OK(t, strings.Contains(got.stdout, "\nright\n"))
 		})
 	}
 }
 
-func TestFindsConfig(t *testing.T) {
-	f := newFixture(t, oneStep("Where", `run: basename "$PWD"`))
-	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))
-	f.write("sub/ci.yaml", oneStep("Sub", "run: 'true'"))
-	f.git("init", "-q", "inner")
-	f.write("other.yaml", oneStep("Other", "run: 'true'"))
-
-	// The config in the root wins over the one in the current directory.
-	got := f.ciIn("sub")
-	assert.OK(t, got.code == 0)
-	assert.OK(t, strings.Contains(got.stdout, "\nrepo\n"))
-	assert.OK(t, !strings.Contains(got.stdout, "Sub"))
-
-	// The search does not leave the repository.
-	got = f.ciIn("inner")
-	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, "inner/ci.yaml: no such file"))
-
-	got = f.ciIn("..")
-	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, "cannot find the repository root"))
-
-	got = f.ci("--config", "other.yaml", "--list")
-	assert.OK(t, got.code == 0)
-	assert.OK(t, got.stdout == "Main\n  Other\n      true\n")
-
-	got = f.ci("--config", "missing.yaml")
-	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.Contains(got.stderr, "missing.yaml"))
-}
-
 func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("Neighbor", "run: 'true'"))
 	for _, name := range []string{"repo ", "repo\n"} {
 		f.git("init", "-q", "../"+name)
@@ -353,6 +472,7 @@ func TestFindsConfigInDirectoryWithTrailingSpace(t *testing.T) {
 }
 
 func TestTimeoutStopsProcessGroup(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -364,9 +484,9 @@ checks:
         run: echo reached
         timeout: 30.5
 `)
-	started := time.Now()
-	got := f.ci()
-	assert.OK(t, time.Since(started) < 4*time.Second)
+	got := f.run()
+	// It did not need the grace period after its timeout of a second.
+	assert.OK(t, f.record("1").Checks[0].Steps[0].Seconds < 1+stopGrace.Seconds())
 	assert.OK(t, got.code == 1)
 	assert.OK(t, matches(`^  timeout +Slow .*  after 1s$`, got.stdout))
 	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Main / Slow\n"))
@@ -375,6 +495,7 @@ checks:
 }
 
 func TestTimeoutKillsStepThatIgnoresSIGTERM(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 checks:
   - name: Main
@@ -384,52 +505,14 @@ checks:
         timeout: 0.5
 `)
 	started := time.Now()
-	got := f.ci()
+	got := f.run()
 	assert.OK(t, time.Since(started) < 30*time.Second)
 	assert.OK(t, got.code == 1)
 	assert.OK(t, gone(f.pid()))
 }
 
-func TestSignalStopsRun(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
-		t.Run(sig.String(), func(t *testing.T) {
-			f := newFixture(t, `
-checks:
-  - name: Main
-    steps:
-      - name: Slow
-        run: |
-          trap 'echo cleaned up; exit 1' INT TERM
-          sleep 60 &
-          echo $! > pid
-          touch started
-          while :; do sleep 0.1; done
-      - name: Later
-        run: echo reached
-`)
-			cmd, stdout, _ := f.command(".")
-			must(t, cmd.Start())
-			ready := eventually(func() bool {
-				_, err := os.Stat(filepath.Join(f.repo, "started"))
-				return err == nil
-			})
-			signaled := time.Now()
-			must(t, cmd.Process.Signal(sig))
-			cmd.Wait()
-
-			assert.OK(t, ready)
-			assert.OK(t, time.Since(signaled) < 4*time.Second, "waited for the grace period")
-			assert.OK(t, cmd.ProcessState.ExitCode() == 128+int(sig))
-			assert.OK(t, strings.Contains(stdout.String(), "\ncleaned up\n"))
-			assert.OK(t, !strings.Contains(stdout.String(), "reached"))
-			assert.OK(t, matches(`^  interrupted +Slow `, stdout.String()))
-			assert.OK(t, matches(`^  not run +Later `, stdout.String()))
-			assert.OK(t, gone(f.pid()))
-		})
-	}
-}
-
 func TestSelect(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, `
 groups:
   slow: {concurrency: 1}
@@ -489,7 +572,7 @@ checks:
 		{"--check", "x", "--step", "Unit"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			got := f.ci(args...)
+			got := f.run(args...)
 			assert.OK(t, got.code == 2)
 			assert.OK(t, got.stdout == "")
 			assert.OK(t, matches(`^ci: no (step|check) named `, got.stderr))
@@ -498,9 +581,10 @@ checks:
 }
 
 func TestInvalidCommandLine(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, oneStep("A", "run: 'true'"))
 	for _, args := range [][]string{{"--unknown"}, {"--group", "A"}, {"A"}, {"--step"}} {
-		got := f.ci(args...)
+		got := f.run(args...)
 		assert.OK(t, got.code == 2)
 		assert.OK(t, got.stdout == "")
 		assert.OK(t, strings.HasSuffix(got.stderr, "(see ci --help)\n"))
@@ -508,6 +592,7 @@ func TestInvalidCommandLine(t *testing.T) {
 }
 
 func TestInvalidConfig(t *testing.T) {
+	t.Parallel()
 	const (
 		check   = "checks:\n  - name: G\n"
 		valid   = check + "    steps:\n      - name: A\n        run: ls\n"
@@ -628,6 +713,7 @@ func TestInvalidConfig(t *testing.T) {
 }
 
 func TestDuplicateNamesMatchLikeFilters(t *testing.T) {
+	t.Parallel()
 	// These are forms of the same letter, but their lower case differs.
 	const a, b = "Σ", "ς"
 	f := newFixture(t, oneStep(a, "run: ls"))
@@ -648,6 +734,7 @@ func TestDuplicateNamesMatchLikeFilters(t *testing.T) {
 }
 
 func TestDecodesConfig(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "ci.yaml")
 	must(t, os.WriteFile(path, []byte(`
 checks:
@@ -704,16 +791,19 @@ checks:
         run: eval "$STEP_B"
 `
 
-// fakeGH answers commit requests from the repository in GH_ORIGIN and records
-// the arguments of status requests. A request that matches GH_FAIL fails.
+// fakeGH stands in for a repository octo/repo, unless GH_REPO names another one
+// as it does for the real gh. It answers commit requests from GH_ORIGIN and
+// records the arguments of status requests. A request that matches GH_FAIL fails.
 const fakeGH = `#!/bin/sh
+repo=${GH_REPO:-octo/repo}
 case "$*" in
 *"$GH_FAIL"*)
 	echo "gh: Not Found (HTTP 404)" >&2
 	exit 1
 	;;
 */statuses/*)
-	printf '%s\n' "$@" >> "$GH_LOG"
+	eval "$GH_POST_HOOK"
+	printf '%s\n' "$@" | sed "s|{owner}/{repo}|$repo|" >> "$GH_LOG"
 	;;
 */commits/*)
 	eval "$GH_HOOK"
@@ -723,6 +813,9 @@ case "$*" in
 		echo "gh: No commit found for SHA: $sha (HTTP 422)" >&2
 		exit 1
 	fi
+	;;
+*full_name*)
+	echo "$repo"
 	;;
 esac
 `
@@ -737,32 +830,42 @@ type signoffFixture struct {
 func newSignoffFixture(t *testing.T, config string) *signoffFixture {
 	t.Helper()
 	f := &signoffFixture{fixture: newFixture(t, config)}
-	bin := t.TempDir()
-	f.log = filepath.Join(bin, "gh.log")
-	must(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o755))
-	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	f.setenv("GH_LOG", f.log)
-	f.setenv("GH_FAIL", "no request")
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	f.log = f.fakeGH(origin)
 	f.setenv("STEP_A", "true")
 	f.setenv("STEP_B", "true")
 
-	origin := filepath.Join(bin, "origin.git")
-	f.setenv("GH_ORIGIN", origin)
 	f.git("init", "-q", "--bare", origin)
 	f.git("remote", "add", "origin", origin)
-	f.git("add", "ci.yaml")
-	f.git("commit", "-q", "-m", "Add config")
 	f.git("commit", "-q", "--allow-empty", "-m", "Second")
 	f.git("push", "-q", "origin", "main")
 	return f
 }
 
-// contexts returns the contexts of the status requests in order.
+// fakeGH puts the fake gh on the PATH and returns the path of its log.
+func (f *fixture) fakeGH(origin string) string {
+	f.t.Helper()
+	bin := f.t.TempDir()
+	log := filepath.Join(bin, "gh.log")
+	must(f.t, os.WriteFile(filepath.Join(bin, "gh"), []byte(fakeGH), 0o755))
+	f.setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.setenv("GH_LOG", log)
+	f.setenv("GH_FAIL", "no request")
+	f.setenv("GH_ORIGIN", origin)
+	return log
+}
+
+// contexts returns the contexts of the status requests in order. Those with a
+// state other than success start with the state.
 func (f *signoffFixture) contexts() []string {
 	var contexts []string
+	state := ""
 	for _, arg := range f.request() {
+		if value, ok := strings.CutPrefix(arg, "state="); ok {
+			state = strings.TrimPrefix(value+" ", "success ")
+		}
 		if context, ok := strings.CutPrefix(arg, "context="); ok {
-			contexts = append(contexts, context)
+			contexts = append(contexts, state+context)
 		}
 	}
 	return contexts
@@ -779,13 +882,13 @@ func (f *signoffFixture) request() []string {
 
 func TestSignoffPostsStatusForHead(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
-	got := f.ci("--signoff")
+	got := f.run("--signoff")
 	args := f.request()
 	assert.OK(t, got.code == 0)
 	assert.Require(t, len(args) > 0)
 	assert.OK(t, args[0] == "api")
 	assert.OK(t, slices.Contains(args, "POST"))
-	assert.OK(t, slices.Contains(args, "repos/{owner}/{repo}/statuses/"+f.git("rev-parse", "HEAD")))
+	assert.OK(t, slices.Contains(args, "repos/octo/repo/statuses/"+f.git("rev-parse", "HEAD")))
 	assert.OK(t, slices.Contains(args, "state=success"))
 	assert.OK(t, slices.Contains(args, "context=signoff/Main"))
 }
@@ -793,19 +896,19 @@ func TestSignoffPostsStatusForHead(t *testing.T) {
 func TestSignoffAllowsNewBranchAtSameCommit(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
 	f.setenv("STEP_A", "git switch -q -c other")
-	got := f.ci("--signoff")
+	got := f.run("--signoff")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, f.request() != nil)
 }
 
 func TestSignoffIsOnByDefault(t *testing.T) {
 	f := newSignoffFixture(t, signoffSteps)
-	got := f.ci("--no-signoff")
+	got := f.run("--no-signoff")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, got.stderr == "")
 	assert.OK(t, f.request() == nil)
 
-	got = f.ci()
+	got = f.run()
 	assert.OK(t, got.code == 0)
 	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/Main"}))
 }
@@ -819,7 +922,6 @@ checks:
 `
 
 func TestSignoffPerCheck(t *testing.T) {
-	const notPassed = `ci: no signoff for "web": not every step passed` + "\n"
 	for name, c := range map[string]struct {
 		env      string // Name of a step script that fails.
 		args     []string
@@ -829,8 +931,8 @@ func TestSignoffPerCheck(t *testing.T) {
 	}{
 		"all pass":            {contexts: []string{"signoff/web", "signoff/my server"}},
 		"required":            {args: []string{"--signoff"}, contexts: []string{"signoff/web", "signoff/my server"}},
-		"one fails":           {env: "STEP_A", code: 1, contexts: []string{"signoff/my server"}, stderr: notPassed},
-		"required, one fails": {env: "STEP_A", args: []string{"--signoff"}, code: 1, contexts: []string{"signoff/my server"}, stderr: notPassed},
+		"one fails":           {env: "STEP_A", code: 1, contexts: []string{"failure signoff/web", "signoff/my server"}},
+		"required, one fails": {env: "STEP_A", args: []string{"--signoff"}, code: 1, contexts: []string{"failure signoff/web", "signoff/my server"}},
 		"other check fails":   {env: "STEP_LINT", code: 1, contexts: []string{"signoff/web", "signoff/my server"}},
 		"selected check":      {args: []string{"--check", "WEB", "--signoff"}, contexts: []string{"signoff/web"}},
 		"selected checks":     {args: []string{"--check", "lint", "--check", "my server"}, contexts: []string{"signoff/my server"}},
@@ -860,7 +962,7 @@ func TestSignoffPerCheck(t *testing.T) {
 			if c.env != "" {
 				f.setenv(c.env, "false")
 			}
-			got := f.ci(c.args...)
+			got := f.run(c.args...)
 			assert.OK(t, got.code == c.code)
 			assert.OK(t, got.stderr == c.stderr)
 			assert.OK(t, slices.Equal(f.contexts(), c.contexts))
@@ -872,7 +974,7 @@ func TestSignoffContinuesAfterFailedRequest(t *testing.T) {
 	f := newSignoffFixture(t, signoffChecks)
 	f.setenv("GH_FAIL", "context=signoff/web")
 	f.setenv("STEP_LINT", "true")
-	got := f.ci()
+	got := f.run()
 	assert.OK(t, got.code == 1)
 	assert.OK(t, got.stderr == `ci: signoff failed for "web": gh: Not Found (HTTP 404)`+"\n")
 	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/my server"}))
@@ -885,197 +987,16 @@ checks:
   - {name: fast, steps: [{name: a, run: 'true'}]}
   - {name: slow, steps: [{name: b, run: 'sleep 1; test ! -e "$GH_LOG"'}]}
 `)
-	got := f.ci("--signoff")
+	got := f.run("--signoff")
 	assert.OK(t, got.code == 0)
 	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/fast", "signoff/slow"}))
-}
-
-func TestSignoffRefused(t *testing.T) {
-	untracked := func(f *signoffFixture) { f.write("new.txt", "") }
-	stepA := func(script string) func(*signoffFixture) {
-		return func(f *signoffFixture) { f.setenv("STEP_A", script) }
-	}
-	const moveAndRestore = "git checkout -q --detach HEAD~ && git checkout -q main"
-	noReflog := func(f *signoffFixture) {
-		f.git("config", "core.logAllRefUpdates", "false")
-		must(f.t, os.RemoveAll(filepath.Join(f.repo, ".git", "logs")))
-	}
-	stepB := func(script string) func(*signoffFixture) {
-		return func(f *signoffFixture) { f.setenv("STEP_B", script) }
-	}
-	for name, c := range map[string]struct {
-		setup []func(*signoffFixture)
-		args  []string
-		want  string
-	}{
-		"failed step":     {setup: []func(*signoffFixture){stepB("false")}, want: "not every step passed"},
-		"partial run":     {args: []string{"--step", "A"}, want: "--step selects only some of the steps"},
-		"untracked file":  {setup: []func(*signoffFixture){untracked}, want: "had uncommitted changes when the run started"},
-		"cleaned by step": {setup: []func(*signoffFixture){untracked, stepB("rm new.txt")}, want: "had uncommitted changes when the run started"},
-		"dirtied by step": {setup: []func(*signoffFixture){stepB("touch new.txt")}, want: "the working tree had uncommitted changes during the run"},
-		"dirtied and cleaned by steps": {
-			setup: []func(*signoffFixture){stepA("touch new.txt"), stepB("rm new.txt")},
-			want:  "the working tree had uncommitted changes during the run",
-		},
-		"HEAD moved and restored by steps": {
-			setup: []func(*signoffFixture){stepA("git checkout -q --detach HEAD~"), stepB("git checkout -q main")},
-			want:  "HEAD moved during the run",
-		},
-		"HEAD moved and restored within a step": {
-			setup: []func(*signoffFixture){stepA(moveAndRestore)},
-			want:  "HEAD moved during the run",
-		},
-		"HEAD moved and restored without a reflog": {
-			setup: []func(*signoffFixture){noReflog, stepA(moveAndRestore)},
-			want:  "the reflog of HEAD is missing",
-		},
-		"HEAD moved and restored with the reflog disabled later": {
-			setup: []func(*signoffFixture){
-				func(f *signoffFixture) { f.git("config", "core.logAllRefUpdates", "false") },
-				stepA(moveAndRestore),
-			},
-			want: "HEAD moved during the run",
-		},
-		"reflog emptied and refilled by step": {
-			setup: []func(*signoffFixture){stepA("git reflog expire --expire=all HEAD && " + moveAndRestore)},
-			want:  "the reflog of HEAD is missing, empty, or incomplete",
-		},
-		"reflog emptied before the run": {
-			setup: []func(*signoffFixture){
-				func(f *signoffFixture) { f.git("reflog", "expire", "--expire=all", "HEAD") },
-				stepA(moveAndRestore),
-			},
-			want: "the reflog of HEAD is missing, empty, or incomplete",
-		},
-		"reflog emptied by step": {
-			setup: []func(*signoffFixture){stepA(moveAndRestore + " && git reflog expire --expire=all HEAD")},
-			want:  "the reflog of HEAD is missing, empty, or incomplete",
-		},
-		"moved HEAD": {
-			setup: []func(*signoffFixture){stepB("git -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m Move")},
-			want:  "HEAD moved during the run",
-		},
-		"unpushed HEAD": {
-			setup: []func(*signoffFixture){func(f *signoffFixture) { f.git("commit", "-q", "--allow-empty", "-m", "Local") }},
-			want:  "HEAD is not pushed",
-		},
-		"stale remote-tracking branch": {
-			setup: []func(*signoffFixture){func(f *signoffFixture) {
-				f.git("commit", "-q", "--allow-empty", "-m", "Local")
-				f.git("update-ref", "refs/remotes/origin/main", "HEAD")
-			}},
-			want: "HEAD is not pushed",
-		},
-		"HEAD pushed to another remote": {
-			setup: []func(*signoffFixture){func(f *signoffFixture) {
-				other := filepath.Join(f.t.TempDir(), "other.git")
-				f.git("init", "-q", "--bare", other)
-				f.git("remote", "add", "other", other)
-				f.git("commit", "-q", "--allow-empty", "-m", "Local")
-				f.git("push", "-q", "other", "main")
-			}},
-			want: "HEAD is not pushed",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newSignoffFixture(t, signoffSteps)
-			for _, setup := range c.setup {
-				setup(f)
-			}
-			got := f.ci(append(c.args, "--signoff")...)
-			assert.OK(t, got.code == 1)
-			assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "Main": `))
-			assert.OK(t, strings.Contains(got.stderr, c.want))
-			assert.OK(t, f.request() == nil)
-		})
-	}
-}
-
-func TestSignoffWatchesParallelChecks(t *testing.T) {
-	const dirty = "the working tree had uncommitted changes during the run"
-	const undone = "touch new.txt; sleep 0.5; rm new.txt"
-	for name, c := range map[string]struct{ web, server, want string }{
-		"clean":      {"true", "true", ""},
-		"dirtied":    {"true", "touch new.txt", dirty},
-		"moved HEAD": {"true", "git checkout -q --detach HEAD~ && git checkout -q main", "HEAD moved during the run"},
-		// The limitation that the README describes.
-		"dirtied and cleaned": {"sleep 1", undone, ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newSignoffFixture(t, signoffChecks)
-			f.setenv("STEP_LINT", "true")
-			f.setenv("STEP_A", c.web)
-			f.setenv("STEP_B", c.server)
-			got := f.ci("--signoff")
-			if c.want == "" {
-				assert.OK(t, got.code == 0)
-				assert.OK(t, len(f.contexts()) == 2)
-				return
-			}
-			assert.OK(t, got.code == 1)
-			assert.OK(t, got.stderr == `ci: no signoff for "web", "my server": `+c.want+"\n")
-			assert.OK(t, f.request() == nil)
-		})
-	}
-
-	// While no step is running, ci also looks between two checks.
-	f := newSignoffFixture(t, `
-groups: {one: {concurrency: 1}}
-checks:
-  - {name: a, group: one, steps: [{name: s, run: touch new.txt}]}
-  - {name: b, group: one, steps: [{name: s, run: rm new.txt}]}
-`)
-	got := f.ci("--signoff")
-	assert.OK(t, got.code == 1)
-	assert.OK(t, got.stderr == `ci: no signoff for "a", "b": `+dirty+"\n")
-	assert.OK(t, f.request() == nil)
-}
-
-func TestConfigPathWithSymlink(t *testing.T) {
-	f := newSignoffFixture(t, signoffSteps)
-	where := oneStep("Where", "run: pwd -P")
-	must(t, os.MkdirAll(filepath.Join(f.repo, "..", "other", "sub"), 0o755))
-	f.write("../other/extra.yaml", where)
-	must(t, os.Symlink("../other/sub", filepath.Join(f.repo, "link")))
-	must(t, os.Symlink("../other/extra.yaml", filepath.Join(f.repo, "extra-link.yaml")))
-	f.git("add", ".")
-	f.git("commit", "-q", "-m", "Add symlinks")
-	f.git("push", "-q", "origin", "main")
-	other, err := filepath.EvalSymlinks(filepath.Join(f.repo, "..", "other"))
-	must(t, err)
-
-	// The system opens other/extra.yaml for each path. The steps have to run
-	// there, and ci must not sign off the repository it was started in.
-	check := func(got outcome) {
-		t.Helper()
-		assert.OK(t, got.code == 1)
-		assert.OK(t, strings.Contains(got.stdout, "\n"+other+"\n"))
-		assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "Main": `))
-		assert.OK(t, f.request() == nil)
-	}
-	check(f.ci("--signoff", "--config", "link/../extra.yaml"))
-	check(f.ci("--signoff", "--config", f.repo+"/link/../extra.yaml"))
-	check(f.ci("--signoff", "--config", "extra-link.yaml"))
-
-	// A shell sets PWD to the path with the symlink.
-	f.setenv("PWD", filepath.Join(f.repo, "link"))
-	check(f.ciIn("link", "--signoff", "--config", "../extra.yaml"))
-}
-
-func TestSignoffRefusedByDefaultIsNotAnError(t *testing.T) {
-	f := newSignoffFixture(t, signoffSteps)
-	f.write("new.txt", "")
-	got := f.ci()
-	assert.OK(t, got.code == 0)
-	assert.OK(t, got.stderr == `ci: no signoff for "Main": the working tree had uncommitted changes when the run started`+"\n")
-	assert.OK(t, f.request() == nil)
 }
 
 func TestSignoffRequestFails(t *testing.T) {
 	for _, args := range [][]string{{"--signoff"}, nil} {
 		f := newSignoffFixture(t, signoffSteps)
 		f.setenv("GH_FAIL", "/statuses/")
-		got := f.ci(args...)
+		got := f.run(args...)
 		assert.OK(t, got.code == 1)
 		assert.OK(t, got.stderr == `ci: signoff failed for "Main": gh: Not Found (HTTP 404)`+"\n")
 		assert.OK(t, f.request() == nil)
@@ -1089,7 +1010,7 @@ func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
 	}{
 		"request fails": {
 			setup: func(f *signoffFixture) { f.setenv("GH_FAIL", "/commits/") },
-			want:  "gh: Not Found (HTTP 404)",
+			want:  "cannot check whether the commit is pushed: gh: Not Found (HTTP 404)",
 		},
 		"gh is missing": {
 			setup: func(f *signoffFixture) {
@@ -1099,22 +1020,149 @@ func TestSignoffRefusedWhenPushCannotBeChecked(t *testing.T) {
 				must(f.t, os.Symlink(git, filepath.Join(bin, "git")))
 				f.setenv("PATH", bin)
 			},
-			want: `exec: "gh": executable file not found in $PATH`,
+			want: `cannot find the GitHub repository: exec: "gh": executable file not found in $PATH`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSignoffFixture(t, signoffSteps)
 			c.setup(f)
-			want := `ci: no signoff for "Main": cannot check whether HEAD is pushed: ` + c.want + "\n"
+			want := `ci: no signoff for "Main": ` + c.want + "\n"
 
-			got := f.ci()
+			got := f.run()
 			assert.OK(t, got.code == 0)
 			assert.OK(t, got.stderr == want)
 
-			got = f.ci("--signoff")
+			got = f.run("--signoff")
 			assert.OK(t, got.code == 1)
 			assert.OK(t, got.stderr == want)
 			assert.OK(t, f.request() == nil)
 		})
 	}
+}
+
+func TestSignoffRefused(t *testing.T) {
+	const (
+		dirty = "the steps left uncommitted or untracked changes"
+		moved = "a step moved HEAD to another commit"
+	)
+	stepA := func(script string) func(*signoffFixture) {
+		return func(f *signoffFixture) { f.setenv("STEP_A", script) }
+	}
+	for name, c := range map[string]struct {
+		setup func(*signoffFixture)
+		args  []string
+		want  string
+	}{
+		"partial run":  {args: []string{"--step", "A"}, want: "--step selects only some of the steps"},
+		"new file":     {setup: stepA("touch new.txt"), want: dirty},
+		"changed file": {setup: stepA("echo '#' >> ci.yaml"), want: dirty},
+		"moved HEAD":   {setup: stepA("git checkout -q --detach HEAD~"), want: moved},
+		"unpushed commit": {
+			setup: func(f *signoffFixture) { f.commit() },
+			want:  "the commit is not pushed",
+		},
+		"stale remote-tracking branch": {
+			setup: func(f *signoffFixture) {
+				f.commit()
+				f.git("update-ref", "refs/remotes/origin/main", "HEAD")
+			},
+			want: "the commit is not pushed",
+		},
+		"commit pushed to another remote": {
+			setup: func(f *signoffFixture) {
+				other := filepath.Join(f.t.TempDir(), "other.git")
+				f.git("init", "-q", "--bare", other)
+				f.git("remote", "add", "other", other)
+				f.commit()
+				f.git("push", "-q", "other", "main")
+			},
+			want: "the commit is not pushed",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, signoffSteps)
+			if c.setup != nil {
+				c.setup(f)
+			}
+			got := f.run(append(c.args, "--signoff")...)
+			assert.OK(t, got.code == 1)
+			assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "Main": `+c.want))
+			assert.OK(t, f.request() == nil)
+
+			// Without --signoff, this is not an error.
+			got = f.run(c.args...)
+			assert.OK(t, got.code == 0)
+			assert.OK(t, strings.Contains(got.stderr, c.want))
+			assert.OK(t, f.request() == nil)
+		})
+	}
+}
+
+func TestSignoffIgnoresChangesInOwnWorktree(t *testing.T) {
+	f := newSignoffFixture(t, signoffSteps)
+	commit := f.git("rev-parse", "HEAD")
+	marker := filepath.Join(t.TempDir(), "go")
+	f.setenv("STEP_A", waitFor+"wait_for '"+marker+"'")
+	id := f.enqueue("--signoff")
+	f.write("new.txt", "")
+	f.commit()
+	f.write("ci.yaml", "broken")
+	must(t, os.WriteFile(marker, nil, 0o644))
+	got := f.ci("wait", id)
+	assert.OK(t, got.code == 0)
+	assert.OK(t, strings.HasSuffix(got.stdout, "Signed off "+commit[:12]+` as "signoff/Main"`+"\n"))
+	assert.OK(t, slices.Contains(f.request(), "repos/octo/repo/statuses/"+commit))
+}
+
+func TestFindsConfig(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Where", `run: pwd -P`))
+	must(t, os.MkdirAll(filepath.Join(f.repo, "sub"), 0o755))
+	f.write("sub/ci.yaml", oneStep("Sub", "run: pwd -P"))
+	must(t, os.Symlink("sub/ci.yaml", filepath.Join(f.repo, "link.yaml")))
+	f.commit()
+
+	// The config in the root wins over the one in the current directory.
+	got := f.ciIn("sub", "--list")
+	assert.OK(t, got.code == 0)
+	assert.OK(t, got.stdout == "Main\n  Where\n      pwd -P\n")
+
+	// Steps run in the directory of the config, after following symlinks.
+	for _, args := range [][]string{
+		{".", "--config", "sub/ci.yaml"},
+		{"sub", "--config", "ci.yaml"},
+		{".", "--config", "link.yaml"},
+		{"..", "--config", "repo/sub/ci.yaml"},
+	} {
+		got = f.ciIn(args[0], args[1:]...)
+		assert.Require(t, got.code == 0)
+		id := f.queuedID(got)
+		assert.OK(t, f.ci("wait", id).code == 0)
+		sub, err := filepath.EvalSymlinks(filepath.Join(f.tree(), "sub"))
+		must(t, err)
+		assert.OK(t, strings.Contains(f.ci("logs", id).stdout, "] Sub\n"+sub+"\n"))
+	}
+
+	f.git("init", "-q", "../inner")
+	for _, c := range []struct {
+		dir  string
+		args []string
+		want string
+	}{
+		{"../inner", nil, "inner/ci.yaml: no such file"}, // The search does not leave the repository.
+		{"..", nil, "cannot find the repository root"},
+		{".", []string{"--config", "missing.yaml"}, "missing.yaml"},
+	} {
+		for _, args := range [][]string{c.args, append([]string{"--list"}, c.args...)} {
+			got = f.ciIn(c.dir, args...)
+			assert.OK(t, got.code == 2)
+			assert.OK(t, strings.Contains(got.stderr, c.want))
+		}
+	}
+
+	// ci has no commit to run for a file outside a repository.
+	f.write("../extra.yaml", oneStep("Extra", "run: ls"))
+	got = f.ci("--config", "../extra.yaml")
+	assert.OK(t, got.code == 2)
+	assert.OK(t, strings.Contains(got.stderr, "cannot find the repository of"))
 }

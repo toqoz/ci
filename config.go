@@ -22,8 +22,6 @@ type config struct {
 	Groups map[text]group `yaml:"groups"`
 	Checks []check        `yaml:"checks"`
 
-	// dir is the directory of the config file. Steps run relative to it.
-	dir string
 	// groupLines has the line of each group in the config file.
 	groupLines map[text]int
 }
@@ -188,9 +186,9 @@ func (c command) String() string {
 
 // findConfig returns the path of ci.yaml in the root of the git repository.
 func findConfig() (string, error) {
-	root, err := output(".", "git", "rev-parse", "--show-toplevel")
+	root, err := clientTools().text(".", "git", "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", fmt.Errorf("cannot find the repository root: %w (use --config outside a repository)", err)
+		return "", fmt.Errorf("cannot find the repository root: %w", err)
 	}
 	return filepath.Join(root, configName), nil
 }
@@ -205,20 +203,74 @@ func joinPath(dir, path string) string {
 	return dir + "/" + path
 }
 
-func loadConfig(path string) (*config, error) {
+// followSymlinks returns path without symlinks, and the paths of the symlinks
+// that it followed.
+func followSymlinks(path string) (resolved string, links []string, err error) {
 	dir, err := os.Getwd()
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	resolved, err := filepath.EvalSymlinks(joinPath(dir, path))
+	// How the shell got to the current directory does not matter.
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return "", nil, err
+	}
+	resolved = dir
+	if filepath.IsAbs(path) {
+		resolved = "/"
+	}
+	rest := strings.Split(path, "/")
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+		if name == "" || name == "." {
+			continue
+		}
+		next := filepath.Join(resolved, name) // Also right for "..".
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		if links = append(links, next); len(links) > 255 {
+			return "", nil, fmt.Errorf("%s: too many symlinks", path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if filepath.IsAbs(target) {
+			resolved = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	return resolved, links, nil
+}
+
+// loadConfig reads a config file from the working tree.
+func loadConfig(path string) (*config, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot load %s: %w", path, err)
 	}
-	data, err := os.ReadFile(resolved)
+	return parseConfig(data, path)
+}
+
+// loadCommittedConfig reads a config file from a commit. The path is relative
+// to the root of the repository.
+func (t tools) loadCommittedConfig(gitDir, commit, path string) (*config, error) {
+	data, err := t.output(gitDir, "git", "cat-file", "blob", commit+":"+path)
 	if err != nil {
-		return nil, fmt.Errorf("cannot load %s: %w", path, err)
+		return nil, fmt.Errorf("cannot load %s from the commit: %w", path, err)
 	}
-	c := &config{dir: filepath.Dir(resolved)}
+	return parseConfig(data, path)
+}
+
+// parseConfig reads a config. The path is only for error messages.
+func parseConfig(data []byte, path string) (*config, error) {
+	c := &config{}
 	if err := decode(data, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
