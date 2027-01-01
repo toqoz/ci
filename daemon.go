@@ -57,6 +57,9 @@ type daemon struct {
 	busy bool
 	// successor is the program that replaces this daemon after the current run.
 	successor, successorVersion string
+	// failures has the reasons why programs could not start as a successor, by
+	// their version.
+	failures map[string]error
 	// stopping is true once ci daemon stop or restart has stopped this daemon.
 	// The queue stays as it is.
 	stopping, restarting bool
@@ -71,9 +74,8 @@ type daemon struct {
 // errStopped is the answer to clients that wait when ci daemon stop takes effect.
 var errStopped = errors.New("the daemon was stopped before the run finished; any ci command starts it again")
 
-// errReplaced is the answer to a client of another version that cannot replace the
-// daemon.
-var errReplaced = errors.New("the program file of this command has been replaced or deleted since it started, and the daemon of the other version cannot answer it; run the command again with the new ci")
+// errProgramChanged is the reason if the program of a client is not there anymore.
+var errProgramChanged = errors.New("its program file has changed or is gone since it started")
 
 // exitTimeout is the time in which a daemon has to exit after the run that it
 // has to stop.
@@ -86,12 +88,13 @@ func runDaemon(args []string) error {
 		return errors.New("ci starts this command itself")
 	}
 	d := &daemon{
-		store:   &store{dir: args[0]},
-		exe:     args[1],
-		version: args[2],
-		quit:    make(chan os.Signal, 2),
-		wake:    make(chan struct{}, 1),
-		busy:    true,
+		store:    &store{dir: args[0]},
+		exe:      args[1],
+		version:  args[2],
+		quit:     make(chan os.Signal, 2),
+		wake:     make(chan struct{}, 1),
+		busy:     true,
+		failures: map[string]error{},
 	}
 	signal.Notify(d.quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	if err := os.Chdir(d.dir); err != nil {
@@ -169,7 +172,7 @@ func lockFile(path string) (*os.File, error) {
 // loop runs what is in the queue until the daemon has to exit.
 func (d *daemon) loop() error {
 	for {
-		if exe, version := d.replacement(); exe != "" && d.handOver(exe, version) {
+		if d.replace() {
 			return nil
 		}
 		select {
@@ -254,7 +257,7 @@ func (d *daemon) leave() error {
 	if err != nil {
 		return err
 	}
-	if d.closed || !d.handOver(d.exe, d.version) {
+	if d.closed || d.handOver(d.exe, d.version) != nil {
 		d.close()
 	}
 	return nil
@@ -285,18 +288,30 @@ func (d *daemon) close() {
 	d.lock.Close()
 }
 
-func (d *daemon) replacement() (exe, version string) {
+// replace hands over to the program that a client has asked for, if any. That can
+// have been long ago, so it looks at the file again. It returns false if this
+// daemon has to go on.
+func (d *daemon) replace() bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	exe, version = d.successor, d.successorVersion
+	exe, version := d.successor, d.successorVersion
 	d.successor = ""
-	return exe, version
+	d.mu.Unlock()
+	if exe == "" || fileVersion(exe) != version {
+		return false
+	}
+	err := d.handOver(exe, version)
+	if err != nil {
+		d.mu.Lock()
+		d.failures[version] = err
+		d.mu.Unlock()
+	}
+	return err == nil
 }
 
 // handOver starts another daemon and lets it take the lock and the socket. It
-// returns false if that is not possible. Clients that lose their connection ask
+// returns an error if that is not possible. Clients that lose their connection ask
 // the other daemon again.
-func (d *daemon) handOver(exe, version string) bool {
+func (d *daemon) handOver(exe, version string) error {
 	reserved, err := d.reserve()
 	if err == nil && reserved == nil {
 		err = errors.New("another daemon is starting")
@@ -307,10 +322,10 @@ func (d *daemon) handOver(exe, version string) bool {
 	}
 	if err != nil {
 		complain("%v", err)
-		return false
+		return err
 	}
 	d.close()
-	return true
+	return nil
 }
 
 // watchDirectory stops the daemon if someone deletes the state directory.
@@ -453,20 +468,25 @@ func (d *daemon) stop(restart, force bool) error {
 // A client asks for a replacement only once. Otherwise, two clients that wait
 // with different versions would replace the daemon of each other forever.
 //
-// If someone has replaced or deleted the program file since the client started,
-// it would not start the version of the client. The client would then ask in vain
-// forever if this daemon does not understand it, so this is an error.
+// If this daemon does not understand a client and its program cannot replace the
+// daemon, trying again is useless, so the client gets an error.
 func (d *daemon) considerReplacement(req request) (retry bool, err error) {
 	understood := req.Protocol == protocol
-	gone := req.Exe == "" || fileVersion(req.Exe) != req.Version
-	if !understood && (gone || req.Version == d.version) {
-		return false, errReplaced
-	}
-	if understood && (gone || req.Version == d.version || req.Retried) {
-		return false, nil
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !req.Retried {
+		delete(d.failures, req.Version) // The reason can be gone by now.
+	}
+	reason := d.failures[req.Version]
+	if req.Exe == "" || req.Version == d.version || fileVersion(req.Exe) != req.Version {
+		reason = errProgramChanged
+	}
+	if understood && (reason != nil || req.Retried) {
+		return false, nil
+	}
+	if reason != nil {
+		return false, fmt.Errorf("the daemon has another version, and this command cannot replace it: %w; run the command again with the current ci", reason)
+	}
 	d.successor, d.successorVersion = req.Exe, req.Version
 	if d.busy {
 		return !understood, nil

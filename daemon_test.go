@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -238,7 +239,7 @@ func TestDaemonRejectsClientWithoutItsProgram(t *testing.T) {
 				answer := f.answer(req)
 				last := answer[len(answer)-1]
 				assert.OK(t, last.Exit != nil && *last.Exit == exitFailed && !last.Retry)
-				assert.OK(t, string(answer[0].Stderr) == "ci: "+errReplaced.Error()+"\n")
+				assert.OK(t, strings.Contains(string(answer[0].Stderr), "its program file has changed or is gone"))
 			}
 			// A client that the daemon understands gets its answer.
 			req.Protocol, req.Retried = protocol, false
@@ -248,6 +249,68 @@ func TestDaemonRejectsClientWithoutItsProgram(t *testing.T) {
 			assert.OK(t, f.daemonPID() == pid)
 		})
 	}
+}
+
+func TestDaemonRejectsClientWhoseProgramCannotStart(t *testing.T) {
+	for name, damage := range map[string]func(exe string) error{
+		"not executable": func(exe string) error { return os.Chmod(exe, 0o600) },
+		"not a program": func(exe string) error {
+			return errors.Join(os.Remove(exe), os.WriteFile(exe, []byte("text"), 0o755))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, oneStep("Step", "run: 'true'"))
+			assert.Require(t, f.run("--no-signoff").code == 0)
+			pid := f.daemonPID()
+			req := f.replaceableRequest(1, "wait")
+			must(t, damage(req.Exe))
+			req.ID, req.Version = 1, fileVersion(req.Exe)
+
+			// The daemon has to try before it knows.
+			assert.OK(t, f.ask(req).Retry)
+			req.Retried = true
+			var got response
+			assert.OK(t, eventually(func() bool {
+				got = f.ask(req)
+				return !got.Retry
+			}))
+			assert.OK(t, strings.HasPrefix(string(got.Stderr), "ci: the daemon has another version") && strings.Contains(string(got.Stderr), req.Exe))
+			log := func() string {
+				data, err := os.ReadFile(filepath.Join(f.store.dir, daemonLog))
+				must(t, err)
+				return string(data)
+			}
+			tried := log()
+			for range 3 {
+				assert.OK(t, !f.ask(req).Retry)
+			}
+			assert.OK(t, log() == tried && f.daemonPID() == pid)
+
+			// A new command makes the daemon try again.
+			req.Retried = false
+			assert.OK(t, f.ask(req).Retry)
+			fixed := f.otherVersion()
+			must(t, os.Rename(fixed.exe, req.Exe))
+			req.Version, req.Retried = fileVersion(req.Exe), false
+			assert.OK(t, f.ask(req).Retry)
+			assert.OK(t, gone(pid))
+		})
+	}
+}
+
+func TestDaemonChecksReplacementAgain(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	id := f.enqueue("--no-signoff")
+	f.waitReady()
+	pid := f.daemonPID()
+	req := f.replaceableRequest(1, "wait")
+	assert.OK(t, f.ask(req).Retry)
+	must(t, os.Chtimes(req.Exe, time.Time{}, time.Now().Add(time.Hour)))
+	must(t, os.WriteFile(marker, nil, 0o644))
+	assert.OK(t, f.ci("wait", id).code == 0)
+	// The same daemon goes on, and with the next run as well.
+	assert.OK(t, f.run("--no-signoff").code == 0)
+	assert.OK(t, f.daemonPID() == pid)
 }
 
 func TestExitingDaemonQueuesNothing(t *testing.T) {
