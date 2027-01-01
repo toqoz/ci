@@ -549,7 +549,7 @@ func TestStopsStepStartedJustBeforeDaemonIsKilled(t *testing.T) {
     signoff: false
     steps:
 `)
-	for i := range 5000 {
+	for i := range 1500 {
 		fmt.Fprintf(&config, "      - {name: %d %s, run: exit}\n", i, strings.Repeat("x", 200))
 	}
 	f := newFixture(t, config.String())

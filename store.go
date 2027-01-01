@@ -147,6 +147,8 @@ type store struct {
 	closed bool
 	// closing is true once the daemon adds nothing to the queue anymore.
 	closing bool
+	// sync is syncFully, unless a test replaces it.
+	sync func(*os.File) error
 	// launcher is the program for processSettings.
 	launcher string
 }
@@ -237,7 +239,8 @@ func (s *store) all() ([]*runRecord, error) {
 
 // writeJSON replaces a file at once, so that readers never see a part of it. sync
 // writes a file or a directory to the disk. It makes sure that the file has its
-// content before it replaces the old one, and that the change itself lasts.
+// content before it replaces the old one, and that the change itself lasts. If
+// only the latter fails, the file is replaced nevertheless, so this is no error.
 func writeJSON(path string, value any, sync func(*os.File) error) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
@@ -257,7 +260,10 @@ func writeJSON(path string, value any, sync func(*os.File) error) error {
 	if err := os.Rename(path+".new", path); err != nil {
 		return err
 	}
-	return syncDirectory(filepath.Dir(path), sync)
+	if err := syncDirectory(filepath.Dir(path), sync); err != nil {
+		complain("a change of %s could be lost in a power failure: %v", path, err)
+	}
+	return nil
 }
 
 func syncDirectory(path string, sync func(*os.File) error) error {
@@ -304,7 +310,18 @@ func (s *store) saveProgress(r *runRecord) error {
 	return writeJSON(filepath.Join(s.runDir(r.ID), recordName), r, syncQuickly)
 }
 
-// add queues a run and sets its ID.
+// notSyncedError means that a run is in the queue, but that it is not certain
+// whether it survives a power failure.
+type notSyncedError struct {
+	err error
+}
+
+func (e notSyncedError) Error() string {
+	return fmt.Sprintf("it could be lost in a power failure: %v", e.err)
+}
+
+// add queues a run and sets its ID. If it returns a notSyncedError, the run is in
+// the queue.
 func (s *store) add(r *runRecord, env []string) error {
 	return s.locked(func() error {
 		if s.closing {
@@ -343,7 +360,14 @@ func (s *store) add(r *runRecord, env []string) error {
 		if err := os.Rename(dir, s.runDir(r.ID)); err != nil {
 			return err
 		}
-		return syncDirectory(filepath.Dir(dir), syncFully)
+		sync := syncFully
+		if s.sync != nil {
+			sync = s.sync
+		}
+		if err := syncDirectory(filepath.Dir(dir), sync); err != nil {
+			return notSyncedError{err}
+		}
+		return nil
 	})
 }
 

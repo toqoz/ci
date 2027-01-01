@@ -189,7 +189,7 @@ These are the exit codes of a run. `ci wait` exits with them:
 | 1 | A check failed, the run could not start, a signoff that you required did not happen, or a request to set a status failed. |
 | 128 + signal | The run was interrupted. `ci cancel` gives 143. |
 
-`ci` itself exits with 0 when the run is in the queue. Every command exits with 2 if the config, the command line, or the ID is invalid.
+`ci` itself exits with 0 when the run is in the queue. This is also the case if it warns that the run could be lost in a power failure, so do not queue it again. Every command exits with 2 if the config, the command line, or the ID is invalid.
 
 Ctrl-C stops `ci wait` and `ci logs`, but not the run. To stop the run, use `ci cancel`.
 It sends `SIGTERM` to the running steps, kills those that do not exit within 5 seconds, and skips the rest. A canceled run sets no commit status.
@@ -249,7 +249,7 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 | `daemon.sock` | The socket on which the daemon answers the `ci` commands. |
 | `daemon.lock` | The process ID of the daemon, which keeps the file locked. |
 | `start.lock` | Locked while a daemon starts. |
-| `ci-launch` | The program of the daemon, as a link or a copy. It applies the umask and the limits, and then becomes the program of the step. It stays usable if you update `ci` during a run. |
+| `ci-launch` | A copy of the program of the daemon. It applies the umask and the limits, and then becomes the program of the step. It stays usable if you update `ci` during a run. |
 | `daemon.log` | Problems that the daemon could not store in a run. |
 
 `ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.

@@ -79,8 +79,9 @@ func (f *fixture) useState(dir string) {
 			}
 		}
 		assert.OK(f.t, eventually(func() bool {
-			if f.daemonActive() {
-				syscall.Kill(f.daemonPID(), syscall.SIGTERM)
+			// The PID is 0 while a daemon starts. That would mean this process group.
+			if pid := f.daemonPID(); pid > 1 && f.daemonActive() {
+				syscall.Kill(pid, syscall.SIGTERM)
 			}
 			return !f.daemonActive()
 		}))
@@ -466,9 +467,9 @@ checks:
         run: echo reached
         timeout: 30.5
 `)
-	started := time.Now()
 	got := f.run()
-	assert.OK(t, time.Since(started) < 4*time.Second)
+	// It did not need the grace period after its timeout of a second.
+	assert.OK(t, f.record("1").Checks[0].Steps[0].Seconds < 1+stopGrace.Seconds())
 	assert.OK(t, got.code == 1)
 	assert.OK(t, matches(`^  timeout +Slow .*  after 1s$`, got.stdout))
 	assert.OK(t, strings.Contains(got.stdout, "\nFailed: Main / Slow\n"))

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -39,6 +42,41 @@ func TestWriteJSONSyncsBeforeAndAfterRename(t *testing.T) {
 	assert.OK(t, errors.Is(err, failure))
 	assert.OK(t, read(path) == "2")
 
+	// Once the file is replaced, a failure comes too late to be an error.
+	must(t, writeJSON(path, 3, func(file *os.File) error {
+		if file.Name() == dir {
+			return failure
+		}
+		return nil
+	}))
+	assert.OK(t, read(path) == "3")
+
 	must(t, writeJSON(path, 4, syncQuickly))
 	assert.OK(t, read(path) == "4")
+}
+
+func TestQueuesRunAlthoughDirectoryCannotBeSynced(t *testing.T) {
+	t.Parallel()
+	s := &store{dir: t.TempDir(), sync: func(*os.File) error { return errors.New("disk failure") }}
+	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
+	d := &daemon{store: s, wake: make(chan struct{}, 1)}
+	for range 2 { // A client that asks again gets the same run.
+		var answer bytes.Buffer
+		out := reply{encoder: json.NewEncoder(&answer)}
+		code, err := d.answer(context.Background(), request{Command: "run", Run: &runRecord{Key: "key", State: queued}}, out)
+		assert.OK(t, code == exitOK && err == nil)
+		var stdout, stderr string
+		for decoder := json.NewDecoder(&answer); decoder.More(); {
+			var part response
+			must(t, decoder.Decode(&part))
+			stdout += string(part.Stdout)
+			stderr += string(part.Stderr)
+		}
+		assert.OK(t, stdout == "1\n")
+		assert.OK(t, stderr == "ci: run 1 is in the queue, but it could be lost in a power failure: disk failure\n" || stderr == "")
+	}
+	assert.OK(t, len(d.wake) == 1)
+	runs, err := s.all()
+	must(t, err)
+	assert.OK(t, len(runs) == 1 && runs[0].State == queued)
 }

@@ -456,7 +456,11 @@ func (d *daemon) considerReplacement(req request) (retry bool) {
 
 func (d *daemon) answer(ctx context.Context, req request, out reply) (int, error) {
 	if req.Command == "run" {
-		if err := d.add(req.Run, req.Env); err != nil {
+		err := d.add(req.Run, req.Env)
+		if notSynced := (notSyncedError{}); errors.As(err, &notSynced) {
+			// The run will execute, so a failure would make people queue it again.
+			out.complain("run %d is in the queue, but %v", req.Run.ID, notSynced)
+		} else if err != nil {
 			return exitFailed, fmt.Errorf("cannot queue the run: %w", err)
 		}
 		d.wakeUp()
