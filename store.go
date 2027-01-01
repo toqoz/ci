@@ -79,8 +79,6 @@ type runRecord struct {
 // signoffPlan has everything that is necessary to finish the signoff of a run
 // whose checks have finished. If the daemon is killed, the next one does that.
 type signoffPlan struct {
-	// Repo is the owner and the name of the GitHub repository.
-	Repo string `json:"repo"`
 	// Pending has the statuses that are not set yet.
 	Pending []commitStatus `json:"pending"`
 	// ExitCode is that of the run if all requests succeed.
@@ -88,6 +86,8 @@ type signoffPlan struct {
 }
 
 type commitStatus struct {
+	// Repo is the owner and the name of the GitHub repository.
+	Repo        string `json:"repo"`
 	Context     string `json:"context"`
 	State       string `json:"state"`
 	Description string `json:"description"`

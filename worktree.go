@@ -284,10 +284,10 @@ func (t tools) checkPushed(tree, repo, sha string) error {
 
 // postStatus does not stop when the run is canceled, because nobody would know
 // whether GitHub has set the status.
-func (t tools) postStatus(tree, repo, sha string, status commitStatus) error {
+func (t tools) postStatus(tree, sha string, status commitStatus) error {
 	t.ctx = context.Background()
 	_, err := t.gh(tree, "--silent", "--method", "POST",
-		"repos/"+repo+"/statuses/"+sha,
+		"repos/"+status.Repo+"/statuses/"+sha,
 		"-f", "state="+status.State,
 		"-f", "context="+status.Context,
 		"-f", "description="+status.Description)

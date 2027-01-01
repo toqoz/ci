@@ -430,9 +430,9 @@ func (s *store) signOff(t tools, r *runRecord, report report, tree string, code 
 		err = t.checkPushed(tree, repo, r.Commit)
 	}
 	if err == nil {
-		plan := &signoffPlan{Repo: repo, ExitCode: code}
+		plan := &signoffPlan{ExitCode: code}
 		for _, c := range checks {
-			status := commitStatus{Context: "signoff/" + string(c.check.Name.text), State: "success", Description: c.description()}
+			status := commitStatus{Repo: repo, Context: "signoff/" + string(c.check.Name.text), State: "success", Description: c.description()}
 			if !hasPassed(c) {
 				status.State = "failure"
 			}
@@ -461,7 +461,7 @@ func (s *store) carryOut(t tools, r *runRecord, tree string) int {
 	plan := r.Plan
 	for len(plan.Pending) > 0 {
 		status := plan.Pending[0]
-		if err := t.postStatus(tree, plan.Repo, r.Commit, status); err != nil {
+		if err := t.postStatus(tree, r.Commit, status); err != nil {
 			r.Problems = append(r.Problems, fmt.Sprintf("signoff failed for %q: %v", strings.TrimPrefix(status.Context, "signoff/"), err))
 			plan.ExitCode = exitFailed
 		} else {
@@ -475,8 +475,41 @@ func (s *store) carryOut(t tools, r *runRecord, tree string) int {
 	return plan.ExitCode
 }
 
+// dropSuperseded removes the pending statuses for which a later run has a result
+// that is already set or about to be set. Otherwise, a signoff that resumes late
+// would replace it with an older one. A later run that is still in the queue does
+// not count: it sets its statuses afterwards, or none at all if it is canceled.
+func (s *store) dropSuperseded(r *runRecord) error {
+	runs, err := s.all()
+	if err != nil {
+		return err
+	}
+	r.Plan.Pending = slices.DeleteFunc(r.Plan.Pending, func(pending commitStatus) bool {
+		for _, later := range slices.Backward(runs) {
+			if later.ID <= r.ID || later.Commit != r.Commit {
+				continue
+			}
+			statuses := slices.Clone(later.Statuses)
+			if later.Plan != nil {
+				statuses = append(statuses, later.Plan.Pending...)
+			}
+			if slices.ContainsFunc(statuses, func(s commitStatus) bool { return s.Repo == pending.Repo && s.Context == pending.Context }) {
+				r.Problems = append(r.Problems, fmt.Sprintf("no signoff for %q: run %d has a newer result",
+					strings.TrimPrefix(pending.Context, "signoff/"), later.ID))
+				return true
+			}
+		}
+		return false
+	})
+	return nil
+}
+
 // resumeSignoff carries out the rest of a plan that another daemon has started.
 func (s *store) resumeSignoff(r *runRecord) int {
+	if err := s.dropSuperseded(r); err != nil {
+		r.Problems = append(r.Problems, fmt.Sprintf("cannot finish the signoff: %v", err))
+		return exitFailed
+	}
 	if len(r.Plan.Pending) == 0 {
 		return r.Plan.ExitCode // The environment may be deleted already.
 	}

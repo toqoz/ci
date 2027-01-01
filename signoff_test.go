@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/toqoz/gopwt/v3/assert"
@@ -51,7 +52,7 @@ checks:
 	assert.OK(t, strings.Contains(got.stdout, "\nSigned off "+commit[:12]+` as "signoff/good"`+"\n"+
 		`Set "signoff/bad" to failure for `+commit[:12]+": "+bad+"\n"))
 	record := f.record("1")
-	assert.OK(t, record.Statuses[1] == commitStatus{"signoff/bad", "failure", bad})
+	assert.OK(t, record.Statuses[1] == commitStatus{"octo/repo", "signoff/bad", "failure", bad})
 }
 
 func TestFailureStatusWithFailFast(t *testing.T) {
@@ -203,11 +204,64 @@ func TestRecoversFinishedSignoff(t *testing.T) {
 	t.Parallel()
 	s := &store{dir: t.TempDir()}
 	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
-	r := &runRecord{State: running, Plan: &signoffPlan{Repo: "octo/repo", ExitCode: 1}}
+	r := &runRecord{State: running, Plan: &signoffPlan{ExitCode: 1}}
 	must(t, s.add(r, nil))
 	must(t, os.Remove(filepath.Join(s.runDir(r.ID), envName)))
 	must(t, s.recover())
 	r, err := s.load(r.ID)
 	must(t, err)
 	assert.OK(t, r.State == finished && *r.ExitCode == 1 && r.Problems == nil && r.Plan == nil)
+}
+
+func TestResumedSignoffKeepsNewerStatuses(t *testing.T) {
+	const sha, repo = "1111111111111111111111111111111111111111", "octo/repo"
+	status := func(repo, context, state string) commitStatus {
+		return commitStatus{Repo: repo, Context: "signoff/" + context, State: state, Description: "text"}
+	}
+	later := func(commit string, statuses ...commitStatus) *runRecord {
+		return &runRecord{State: finished, Commit: commit, Statuses: statuses}
+	}
+	both := []string{"signoff/web", "failure signoff/server"}
+	onlyWeb := both[:1]
+	for name, c := range map[string]struct {
+		later *runRecord
+		want  []string
+	}{
+		"no later run": {nil, both},
+		"later status": {later(sha, status(repo, "server", "success")), onlyWeb},
+		"later plan": {&runRecord{State: running, Commit: sha, Plan: &signoffPlan{
+			Pending: []commitStatus{status(repo, "server", "success")},
+		}}, append(slices.Clone(onlyWeb), "signoff/server")},
+		// This run sets its statuses afterwards, unless someone cancels it.
+		"later run in the queue":   {&runRecord{State: queued, Commit: sha}, both},
+		"other commit":             {later(strings.Repeat("2", 40), status(repo, "server", "success")), both},
+		"other repository":         {later(sha, status("octo/other", "server", "success")), both},
+		"other check":              {later(sha, status(repo, "lint", "success")), both},
+		"later run without status": {later(sha), both},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, signoffSteps)
+			must(t, os.MkdirAll(filepath.Join(f.store.dir, "runs"), 0o700))
+			r := &runRecord{State: running, Commit: sha, Plan: &signoffPlan{ExitCode: 1, Pending: []commitStatus{
+				status(repo, "web", "success"), status(repo, "server", "failure"),
+			}}}
+			must(t, f.store.add(r, f.env))
+			if c.later != nil {
+				now := time.Now()
+				c.later.Finished = &now
+				must(t, f.store.add(c.later, f.env))
+			}
+			must(t, f.store.recover())
+			assert.OK(t, slices.Equal(f.contexts(), c.want))
+			r, err := f.store.load(1)
+			must(t, err)
+			assert.OK(t, r.State == finished && *r.ExitCode == 1)
+			if slices.Equal(c.want, both) {
+				assert.OK(t, len(r.Statuses) == 2 && r.Problems == nil)
+				return
+			}
+			assert.OK(t, len(r.Statuses) == 1)
+			assert.OK(t, slices.Equal(r.Problems, []string{`no signoff for "server": run 2 has a newer result`}))
+		})
+	}
 }
