@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -147,4 +149,65 @@ func TestLongDescription(t *testing.T) {
 	got := c.description()
 	assert.OK(t, utf8.RuneCountInString(got) == maxDescription && utf8.ValidString(got))
 	assert.OK(t, strings.HasPrefix(got, "20/20 steps failed: テスト 0 (exit 1), ") && strings.HasSuffix(got, "…"))
+}
+
+func TestResumesSignoffOfKilledDaemon(t *testing.T) {
+	web, server := "signoff/web", "signoff/my server"
+	for name, c := range map[string]struct {
+		blocked string // The request that is active when the daemon is killed.
+		stepA   string
+		args    []string
+		code    int
+		want    []string
+	}{
+		"before the first status": {blocked: "web", stepA: "true", want: []string{web, server}},
+		"after the first status":  {blocked: "my server", stepA: "true", want: []string{web, server}},
+		"with a failure":          {blocked: "my server", stepA: "false", code: 1, want: []string{"failure " + web, server}},
+		"required":                {blocked: "my server", stepA: "true", args: []string{"--signoff"}, want: []string{web, server}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, signoffChecks)
+			f.setenv("STEP_LINT", "true")
+			f.setenv("STEP_A", c.stepA)
+			marker := filepath.Join(t.TempDir(), "go")
+			f.setenv("GH_POST_HOOK", `case "$*" in *"signoff/`+c.blocked+`"*) [ -e '`+marker+`' ] || { echo $$ > pid; touch ready; sleep 60; } ;; esac`)
+			id := f.enqueue(c.args...)
+			next := f.enqueue("--no-signoff", "--check", "lint")
+			for range 2 { // The daemon that resumes the signoff can be killed as well.
+				f.waitReady()
+				pid := f.pid()
+				must(t, os.Remove(filepath.Join(f.tree(), "ready")))
+				f.killDaemon()
+				assert.OK(t, f.ci("list").code == 0)
+				assert.OK(t, gone(pid))
+			}
+			f.waitReady()
+			// It is still too late to cancel the run.
+			assert.OK(t, strings.Contains(f.ci("cancel", id).stderr, "is being signed off"))
+			must(t, os.WriteFile(marker, nil, 0o644))
+			f.killDaemon()
+
+			got := f.ci("wait", id)
+			assert.OK(t, got.code == c.code)
+			assert.OK(t, got.stderr == "")
+			assert.OK(t, slices.Equal(f.contexts(), c.want))
+			assert.OK(t, strings.Count(got.stdout, f.git("rev-parse", "HEAD")[:12]) == 2)
+			assert.OK(t, f.ci("wait", next).code == 0)
+			_, err := os.Stat(filepath.Join(f.store.runDir(1), envName))
+			assert.OK(t, os.IsNotExist(err))
+		})
+	}
+}
+
+func TestRecoversFinishedSignoff(t *testing.T) {
+	t.Parallel()
+	s := &store{dir: t.TempDir()}
+	must(t, os.Mkdir(filepath.Join(s.dir, "runs"), 0o700))
+	r := &runRecord{State: running, Plan: &signoffPlan{Repo: "octo/repo", ExitCode: 1}}
+	must(t, s.add(r, nil))
+	must(t, os.Remove(filepath.Join(s.runDir(r.ID), envName)))
+	must(t, s.recover())
+	r, err := s.load(r.ID)
+	must(t, err)
+	assert.OK(t, r.State == finished && *r.ExitCode == 1 && r.Problems == nil && r.Plan == nil)
 }

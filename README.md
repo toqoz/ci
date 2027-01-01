@@ -231,7 +231,7 @@ You do not have to start the daemon, but you can control it:
 
 The daemon keeps nothing only in memory, so it can also stop at any other time:
 
-- **It is killed, or the machine restarts.** The current run counts as interrupted. The next `ci` command starts another daemon, which first stops what is left of that run, including steps and requests to GitHub, and then continues with the queue. A `ci wait` or `ci logs -f` that is still running does this at once and goes on. If there is none, nothing happens until you run `ci` again, because nothing else watches the daemon.
+- **It is killed, or the machine restarts.** The current run counts as interrupted, unless `ci` was already setting its [commit statuses](#sign-off-a-commit). The next `ci` command starts another daemon, which first stops what is left of that run, including steps and requests to GitHub, and then continues with the queue. A `ci wait` or `ci logs -f` that is still running does this at once and goes on. If there is none, nothing happens until you run `ci` again, because nothing else watches the daemon.
 - **It receives `SIGTERM`.** It stops the current run and exits. If there are runs in the queue, another daemon starts and continues with them.
 - **You run another version of `ci`.** That version replaces the daemon. If a run is active, the old daemon finishes it first and answers meanwhile. If the two versions cannot talk to each other, the command waits until then. `ci` compares the path, the size, and the modification time of the program file, so a new build also counts as another version.
 
@@ -295,7 +295,9 @@ You can limit this to some of the checks with `--check`, for example `ci --check
 
 The description names the failed steps and is at most 140 characters long. It contains no output and no error messages, because anyone who can see the repository can read it.
 
-**An interrupted run sets no status at all**, even for checks that had already passed or failed. A run is interrupted by `ci cancel`, `ci daemon stop --force`, or `ci daemon restart --force`, or because the daemon received a signal or was killed, or the machine stopped. Such a run does not tell whether the commit is good. A run that could not start, for example because a submodule is missing, sets no status either.
+**An interrupted run sets no status at all**, even for checks that had already passed or failed. A run is interrupted by `ci cancel`, `ci daemon stop --force`, or `ci daemon restart --force`, or because the daemon received a signal or was killed, or the machine stopped. Such a run does not tell whether the commit is good.
+A run counts as interrupted only until all of its checks have finished and `ci` starts to set statuses. After that, its result is final. If the daemon is killed or the machine stops before all statuses are set, the next daemon sets the others, and the run ends with the result of its checks.
+A run that could not start, for example because a submodule is missing, sets no status either.
 A status that an earlier run has set stays in these cases. Otherwise, the last run that sets it wins: a `failure` replaces a `success`, and the other way round.
 
 There is also no status if any of these is true:

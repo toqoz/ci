@@ -64,9 +64,9 @@ type runRecord struct {
 	Seconds  float64 `json:"seconds"`
 	// Checks has every selected check and step from the start.
 	Checks []checkRecord `json:"checks"`
-	// SigningOff is true once the daemon sets statuses. Then it is too late to
+	// Plan is not nil while the daemon sets statuses. Then it is too late to
 	// cancel the run.
-	SigningOff bool `json:"signing_off,omitempty"`
+	Plan *signoffPlan `json:"signoff_plan,omitempty"`
 	// Statuses has the commit statuses that were set.
 	Statuses []commitStatus `json:"statuses,omitempty"`
 	// Problems has the messages about the run other than failed steps.
@@ -74,6 +74,17 @@ type runRecord struct {
 	// Groups has the process groups of steps that may still exist. The next run
 	// does not start before they are gone.
 	Groups []processGroup `json:"process_groups,omitempty"`
+}
+
+// signoffPlan has everything that is necessary to finish the signoff of a run
+// whose checks have finished. If the daemon is killed, the next one does that.
+type signoffPlan struct {
+	// Repo is the owner and the name of the GitHub repository.
+	Repo string `json:"repo"`
+	// Pending has the statuses that are not set yet.
+	Pending []commitStatus `json:"pending"`
+	// ExitCode is that of the run if all requests succeed.
+	ExitCode int `json:"exit_code"`
 }
 
 type commitStatus struct {
@@ -281,6 +292,7 @@ func (s *store) end(r *runRecord, code int) error {
 			r.Problems = append(r.Problems, fmt.Sprintf("cannot delete a file of the run: %v", err))
 		}
 	}
+	r.Plan = nil
 	r.finish(code)
 	if err := s.save(r); err != nil {
 		return err

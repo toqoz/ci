@@ -280,7 +280,7 @@ func (s *store) cancel(id int, retried bool, out reply) (int, error) {
 			}
 			return fmt.Errorf("run %d has already finished", id)
 		case running:
-			if r.SigningOff {
+			if r.Plan != nil {
 				return fmt.Errorf("run %d has finished its checks and is being signed off", id)
 			}
 			message = fmt.Sprintf("Stopping run %d", id)

@@ -774,10 +774,12 @@ func TestConfigKeepsFinalNewlines(t *testing.T) {
 }
 
 func TestStopsRequestsOfKilledDaemon(t *testing.T) {
-	for _, hook := range []string{"GH_HOOK", "GH_POST_HOOK"} {
+	// The new daemon finishes a signoff that has started to set statuses.
+	for hook, want := range map[string]int{"GH_HOOK": 137, "GH_POST_HOOK": 0} {
 		t.Run(hook, func(t *testing.T) {
 			f := newSignoffFixture(t, oneStep("Step", `run: "[ -z \"$CHECK\" ] || { sleep 1; test ! -e stray; }"`))
-			f.setenv(hook, "echo $$ > pid; touch ready; while :; do touch stray; sleep 0.05; done")
+			once := filepath.Join(t.TempDir(), "once")
+			f.setenv(hook, "[ -e '"+once+"' ] || { touch '"+once+"'; echo $$ > pid; touch ready; while :; do touch stray; sleep 0.05; done; }")
 			first := f.enqueue()
 			f.waitReady()
 			pid := f.pid()
@@ -785,10 +787,10 @@ func TestStopsRequestsOfKilledDaemon(t *testing.T) {
 			f.killDaemon()
 			f.setenv("CHECK", "1")
 			second := f.enqueue("--no-signoff")
-			assert.OK(t, f.ci("wait", first).code == 137)
+			assert.OK(t, f.ci("wait", first).code == want)
 			assert.OK(t, gone(pid))
 			assert.OK(t, f.ci("wait", second).code == 0)
-			assert.OK(t, f.request() == nil)
+			assert.OK(t, (f.request() == nil) == (want == 137))
 		})
 	}
 }

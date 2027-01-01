@@ -151,7 +151,8 @@ func (c checkResult) record(log string, active *activeCheck) checkRecord {
 }
 
 // recover ends the run of a daemon that was killed, and stops everything that the
-// daemon had started for it.
+// daemon had started for it. If its checks had finished and the daemon had begun
+// to set statuses, recover sets the others, and the run ends normally.
 func (s *store) recover() error {
 	runs, err := s.all()
 	if err != nil {
@@ -161,8 +162,15 @@ func (s *store) recover() error {
 		if r.State != running {
 			continue
 		}
-		r.Problems = append(r.Problems, "the daemon was killed or the machine stopped before the run finished")
 		r.stopGroups()
+		if r.Plan != nil {
+			code := s.resumeSignoff(r)
+			if err := s.locked(func() error { return s.end(r, code) }); err != nil {
+				return err
+			}
+			continue
+		}
+		r.Problems = append(r.Problems, "the daemon was killed or the machine stopped before the run finished")
 		err := s.locked(func() error {
 			if s.canceled(r.ID) {
 				return s.end(r, 128+int(syscall.SIGTERM))
@@ -273,34 +281,42 @@ func (s stopSignal) Error() string {
 	return "the run was canceled or interrupted"
 }
 
-// perform runs the checks of r and signs them off. It returns the exit code. An
-// error means that the checks could not start.
-func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Signal) (int, error) {
-	var env []string
-	data, err := os.ReadFile(filepath.Join(s.runDir(r.ID), envName))
-	if err == nil {
-		err = json.Unmarshal(data, &env)
-	}
-	if err != nil {
-		return 0, fmt.Errorf("cannot read the environment of the run: %w", err)
-	}
-	if err := s.checkLeftovers(); err != nil {
-		return 0, err
-	}
-	store := func(g processGroup) error {
+// runTools returns the tools for the programs of a run, which have the environment
+// and the settings of the shell that queued it. problems has a message for each
+// setting that this daemon cannot apply.
+func (s *store) runTools(ctx context.Context, r *runRecord) (t tools, problems []string, err error) {
+	t.ctx = ctx
+	t.store = func(g processGroup) error {
 		r.Groups = append(withoutGone(r.Groups), g)
 		return s.save(r)
 	}
-	var l launcher
-	if r.Settings != nil {
-		settings, problems, err := r.Settings.fit()
-		if err != nil {
-			return 0, err
-		}
-		r.Problems = append(r.Problems, problems...)
-		l = launcher{s.launcher, settings}
+	data, err := os.ReadFile(filepath.Join(s.runDir(r.ID), envName))
+	if err == nil {
+		err = json.Unmarshal(data, &t.env)
 	}
-	t := tools{ctx: ctx, env: env, store: store, launcher: l}
+	if err != nil {
+		return t, nil, fmt.Errorf("cannot read the environment of the run: %w", err)
+	}
+	if r.Settings != nil {
+		t.launcher.program = s.launcher
+		if t.launcher.settings, problems, err = r.Settings.fit(); err != nil {
+			return t, nil, err
+		}
+	}
+	return t, problems, nil
+}
+
+// perform runs the checks of r and signs them off. It returns the exit code. An
+// error means that the checks could not start.
+func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Signal) (int, error) {
+	if err := s.checkLeftovers(); err != nil {
+		return 0, err
+	}
+	t, problems, err := s.runTools(ctx, r)
+	if err != nil {
+		return 0, err
+	}
+	r.Problems = append(r.Problems, problems...)
 	tree, err := s.checkout(t, r.GitDir, r.Commit)
 	if err != nil {
 		return 0, fmt.Errorf("cannot check out %.12s: %w", r.Commit, err)
@@ -313,15 +329,15 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 	if err != nil {
 		return 0, err
 	}
-	run := newRunner(checks, conf.Groups, filepath.Join(tree, filepath.Dir(r.Config)), env)
-	run.launcher = l
+	run := newRunner(checks, conf.Groups, filepath.Join(tree, filepath.Dir(r.Config)), t.env)
+	run.launcher = t.launcher
 	run.failFast = r.FailFast
 	run.signals = signals
 	for _, c := range r.Checks {
 		run.logs = append(run.logs, filepath.Join(s.runDir(r.ID), c.Log))
 	}
 	var saveErr error
-	run.store = store
+	run.store = t.store
 	run.changed = func(active []*activeCheck) {
 		r.Groups = withoutGone(r.Groups)
 		for i := range r.Checks {
@@ -356,18 +372,15 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		code = exitFailed
 	}
 	if r.Signoff == nil || *r.Signoff {
-		signoffCode := s.signOff(t, r, run.report, tree)
-		if signoffCode != exitOK {
-			code = signoffCode
-		}
+		code = s.signOff(t, r, run.report, tree, code)
 	}
 	return code, nil
 }
 
 // signOff sets a commit status for each check that passed or failed, unless the
-// check turns signoff off. It returns the exit code for the signoff alone.
-func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
-	code := exitOK
+// check turns signoff off. code is the exit code of the checks. It returns that of
+// the run.
+func (s *store) signOff(t tools, r *runRecord, report report, tree string, code int) int {
 	// skip removes checks and gives the reason. An explicit request that was not
 	// met is an error. The default is not, so that partial and work-in-progress
 	// runs stay usable. A check that failed makes the run fail in any case.
@@ -417,10 +430,18 @@ func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
 		err = t.checkPushed(tree, repo, r.Commit)
 	}
 	if err == nil {
-		err = s.startSigningOff(t.ctx, r)
+		plan := &signoffPlan{Repo: repo, ExitCode: code}
+		for _, c := range checks {
+			status := commitStatus{Context: "signoff/" + string(c.check.Name.text), State: "success", Description: c.description()}
+			if !hasPassed(c) {
+				status.State = "failure"
+			}
+			plan.Pending = append(plan.Pending, status)
+		}
+		err = s.startSigningOff(t.ctx, r, plan)
 	}
 	// If the run was stopped, that is the reason, even if it made gh fail.
-	if cause := context.Cause(t.ctx); cause != nil && !r.SigningOff {
+	if cause := context.Cause(t.ctx); cause != nil && r.Plan == nil {
 		err = cause
 	}
 	if err != nil {
@@ -430,22 +451,46 @@ func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
 		}
 		return code
 	}
-	for _, c := range checks {
-		status := commitStatus{Context: "signoff/" + string(c.check.Name.text), State: "success", Description: c.description()}
-		if !hasPassed(c) {
-			status.State = "failure"
+	return s.carryOut(t, r, tree)
+}
+
+// carryOut sets the statuses of the plan that are still pending, and returns the
+// exit code of the run. It stores each step. If the daemon is killed between a
+// request and the next save, the same status is set twice, which does no harm.
+func (s *store) carryOut(t tools, r *runRecord, tree string) int {
+	plan := r.Plan
+	for len(plan.Pending) > 0 {
+		status := plan.Pending[0]
+		if err := t.postStatus(tree, plan.Repo, r.Commit, status); err != nil {
+			r.Problems = append(r.Problems, fmt.Sprintf("signoff failed for %q: %v", strings.TrimPrefix(status.Context, "signoff/"), err))
+			plan.ExitCode = exitFailed
+		} else {
+			r.Statuses = append(r.Statuses, status)
 		}
-		if err := t.postStatus(tree, repo, r.Commit, status); err != nil {
-			r.Problems = append(r.Problems, fmt.Sprintf("signoff failed for %q: %v", c.check.Name.text, err))
-			code = exitFailed
-			continue
-		}
-		r.Statuses = append(r.Statuses, status)
+		plan.Pending = plan.Pending[1:]
 		if err := s.save(r); err != nil {
 			complain("cannot store the signoff of run %d: %v", r.ID, err)
 		}
 	}
-	return code
+	return plan.ExitCode
+}
+
+// resumeSignoff carries out the rest of a plan that another daemon has started.
+func (s *store) resumeSignoff(r *runRecord) int {
+	if len(r.Plan.Pending) == 0 {
+		return r.Plan.ExitCode // The environment may be deleted already.
+	}
+	t, _, err := s.runTools(context.Background(), r)
+	if err != nil {
+		r.Problems = append(r.Problems, fmt.Sprintf("cannot finish the signoff: %v", err))
+		return exitFailed
+	}
+	// The plan names the repository, so gh does not need the working tree.
+	tree := s.worktreePath(r.GitDir)
+	if _, err := os.Stat(tree); err != nil {
+		tree = s.dir
+	}
+	return s.carryOut(t, r, tree)
 }
 
 // maxDescription is the number of characters that GitHub allows.
@@ -478,9 +523,10 @@ func (c checkResult) description() string {
 	return string(text)
 }
 
-// startSigningOff marks the point after which the run cannot be canceled. A run
-// is therefore either canceled or gets statuses, but never both.
-func (s *store) startSigningOff(ctx context.Context, r *runRecord) error {
+// startSigningOff stores the plan. From then on, the run cannot be canceled, and
+// another daemon finishes the signoff if this one is killed. A run is therefore
+// either interrupted or gets its statuses, but never both.
+func (s *store) startSigningOff(ctx context.Context, r *runRecord, plan *signoffPlan) error {
 	return s.locked(func() error {
 		if s.canceled(r.ID) {
 			return stopSignal(syscall.SIGTERM)
@@ -488,9 +534,9 @@ func (s *store) startSigningOff(ctx context.Context, r *runRecord) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		r.SigningOff = true
+		r.Plan = plan
 		if err := s.save(r); err != nil {
-			r.SigningOff = false
+			r.Plan = nil
 			return err
 		}
 		return nil
