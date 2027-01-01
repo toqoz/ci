@@ -78,9 +78,9 @@ var errStopped = errors.New("the daemon was stopped before the run finished; any
 // errProgramChanged is the reason if the program of a client is not there anymore.
 var errProgramChanged = errors.New("its program file has changed or is gone since it started")
 
-// errQueueNeedsDaemon is the reason why an older program cannot replace the
-// daemon.
-var errQueueNeedsDaemon = errors.New("the daemon has a newer version, and the runs in the queue need it; use that version of ci, or run the command again when the queue is empty")
+// errQueueNotEmpty is the answer to a client with another protocol while there
+// are runs that have not finished.
+var errQueueNotEmpty = errors.New("the daemon has another version of ci, which has to finish its runs first; use that version, or run the command again when no run is active or in the queue")
 
 // exitTimeout is the time in which a daemon has to exit after the run that it
 // has to stop.
@@ -318,15 +318,16 @@ func (d *daemon) replace() bool {
 }
 
 // checkQueue returns an error if a program with another protocol cannot replace
-// the daemon because of the runs in the queue. An older one could not read their
-// config files. Call it with the lock.
-func (d *daemon) checkQueue(other int) error {
-	if other >= protocol {
+// a daemon because there are runs that have not finished. It might not be able to
+// read their config files. The daemon calls it with the lock. Clients call it as
+// well, because a daemon of an older version does not.
+func (s *store) checkQueue(other int) error {
+	if other == protocol {
 		return nil
 	}
-	runs, err := d.all()
-	if err == nil && slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State == queued }) {
-		err = errQueueNeedsDaemon
+	runs, err := s.all()
+	if err == nil && slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State != finished }) {
+		err = errQueueNotEmpty
 	}
 	return err
 }
@@ -422,6 +423,11 @@ func (d *daemon) serve(conn net.Conn) {
 		}
 		return
 	}
+	if req.Command == "hello" {
+		code := exitOK
+		out.encoder.Encode(response{Protocol: protocol, Exit: &code})
+		return
+	}
 	d.countWaiting(1)
 	defer d.countWaiting(-1)
 	retry, err := d.considerReplacement(req)
@@ -489,16 +495,18 @@ func (d *daemon) stop(req request) error {
 }
 
 // considerReplacement lets the program of a client replace the daemon if it is
-// another version. It returns true if the client has to try again: because the
-// replacement takes place now, or because this daemon does not understand it.
-// Otherwise the current run finishes first, and this daemon answers meanwhile.
+// another version. It returns true if the client has to try again, because the
+// replacement takes place now. Otherwise the current run finishes first, and this
+// daemon answers meanwhile.
+//
+// A program with another protocol can replace the daemon only if all runs have
+// finished. Until then, the client gets an error.
 //
 // A client asks for a replacement only once. Otherwise, two clients that wait
 // with different versions would replace the daemon of each other forever.
 //
 // If this daemon does not understand a client and its program cannot replace the
-// daemon, trying again is useless, so the client gets an error. The same applies
-// to an older program while there are runs in the queue.
+// daemon, trying again is useless, so the client gets an error.
 func (d *daemon) considerReplacement(req request) (retry bool, err error) {
 	understood := req.Protocol == protocol
 	d.mu.Lock()

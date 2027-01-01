@@ -3,11 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -192,58 +195,89 @@ func (f *fixture) replaceableRequest(protocol int, command string) request {
 	return request{Protocol: protocol, Exe: exe, Version: fileVersion(exe), Command: command}
 }
 
-func TestDaemonRejectsOtherProtocol(t *testing.T) {
-	for name, number := range map[string]int{"older": 1, "newer": protocol + 1} {
+func TestDaemonRejectsOtherProtocolUntilRunsFinish(t *testing.T) {
+	for name, number := range map[string]int{"older": protocol - 1, "newer": protocol + 1} {
 		t.Run(name, func(t *testing.T) {
 			f, marker := newBlockedFixture(t)
 			first := f.enqueue("--no-signoff")
 			f.waitReady()
-			// With protocol 1, a client could leave out the ID.
-			req := f.replaceableRequest(number, "wait")
-			for _, retried := range []bool{false, true} {
-				req.Retried = retried
-				got := f.ask(req)
-				assert.OK(t, got.Retry && got.Exit == nil && got.Stdout == nil && got.Stderr == nil)
+			pid := f.daemonPID()
+			list := f.replaceableRequest(number, "list")
+			restart := list
+			restart.Command, restart.Restart, restart.Force = "stop", true, true
+			rejected := func() {
+				t.Helper()
+				for _, req := range []request{list, restart} {
+					for _, retried := range []bool{false, true} {
+						req.Retried = retried
+						answer := f.answer(req)
+						last := answer[len(answer)-1]
+						assert.OK(t, last.Exit != nil && *last.Exit == exitFailed)
+						assert.OK(t, string(answer[0].Stderr) == "ci: "+errQueueNotEmpty.Error()+"\n")
+					}
+				}
 			}
-			assert.OK(t, f.record(first).State == running)
-
-			// The replacement starts after the run.
-			old := f.daemonPID()
+			rejected() // One run is active.
+			second := f.enqueue("--no-signoff")
+			rejected() // Another one is in the queue.
 			must(t, os.WriteFile(marker, nil, 0o644))
-			assert.OK(t, eventually(func() bool { return f.record(first).State == finished }))
-			assert.OK(t, gone(old))
+			assert.OK(t, f.ci("wait", first).code == 0)
+			assert.OK(t, f.ci("wait", second).code == 0)
+			assert.OK(t, f.daemonPID() == pid)
+
+			assert.OK(t, f.ask(list).Retry)
+			assert.OK(t, gone(pid))
 		})
 	}
 }
 
-func TestOlderVersionDoesNotTakeQueue(t *testing.T) {
-	f, marker := newBlockedFixture(t)
-	first := f.enqueue("--no-signoff")
-	f.waitReady()
-	pid := f.daemonPID()
-	// Without a queue, the older client waits for its turn.
-	older := f.replaceableRequest(protocol-1, "list")
-	assert.OK(t, f.ask(older).Retry)
-	older.Retried = true
-
-	// A run that enters the queue meanwhile keeps the daemon.
-	second := f.enqueue("--no-signoff")
-	restart := older
-	restart.Command, restart.Restart, restart.Force = "stop", true, true
-	for _, req := range []request{older, restart} {
-		answer := f.answer(req)
-		last := answer[len(answer)-1]
-		assert.OK(t, last.Exit != nil && *last.Exit == exitFailed)
-		assert.OK(t, string(answer[0].Stderr) == "ci: "+errQueueNeedsDaemon.Error()+"\n")
+// The daemon of an older version lets any program replace it after the current
+// run, so the client must not ask for that.
+func TestClientLeavesOlderDaemonAloneUntilRunsFinish(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	must(t, os.MkdirAll(f.store.runDir(1), 0o700))
+	// The path of a socket can only be short.
+	dir, err := os.MkdirTemp("/tmp", "ci-test-")
+	must(t, err)
+	defer os.RemoveAll(dir)
+	listener, err := net.Listen("unix", filepath.Join(dir, "s"))
+	must(t, err)
+	defer listener.Close()
+	must(t, os.Rename(filepath.Join(dir, "s"), filepath.Join(f.store.dir, socketName)))
+	var mu sync.Mutex
+	var commands []string
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var req request
+			json.NewDecoder(conn).Decode(&req)
+			mu.Lock()
+			commands = append(commands, req.Command)
+			mu.Unlock()
+			code := exitOK
+			if req.Exe == "" {
+				code = exitFailed // It does not know hello.
+			}
+			json.NewEncoder(conn).Encode(response{Exit: &code})
+			conn.Close()
+		}
+	}()
+	for _, state := range []runState{queued, running} {
+		must(t, f.store.save(&runRecord{ID: 1, State: state}))
+		for _, args := range [][]string{{"list"}, {"--no-signoff"}, {"daemon", "restart", "--force"}} {
+			got := f.ci(args...)
+			assert.OK(t, got == outcome{code: 1, stderr: "ci: " + errQueueNotEmpty.Error() + "\n"})
+		}
 	}
-	must(t, os.WriteFile(marker, nil, 0o644))
-	assert.OK(t, f.ci("wait", first).code == 0)
-	assert.OK(t, f.ci("wait", second).code == 0)
-	assert.OK(t, f.daemonPID() == pid)
-
-	// Once the queue is empty, it can replace the daemon.
-	assert.OK(t, f.ask(older).Retry)
-	assert.OK(t, gone(pid))
+	must(t, f.store.save(&runRecord{ID: 1, State: finished}))
+	assert.OK(t, f.ci("list").code == 0)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.OK(t, slices.Equal(slices.Compact(commands), []string{"hello", "list"}))
 }
 
 func TestDaemonRejectsClientWithoutItsProgram(t *testing.T) {
@@ -333,8 +367,8 @@ func TestDaemonChecksReplacementAgain(t *testing.T) {
 	id := f.enqueue("--no-signoff")
 	f.waitReady()
 	pid := f.daemonPID()
-	req := f.replaceableRequest(1, "wait")
-	assert.OK(t, f.ask(req).Retry)
+	req := f.replaceableRequest(protocol, "list")
+	assert.OK(t, !f.ask(req).Retry) // It is the successor after the run.
 	must(t, os.Chtimes(req.Exe, time.Time{}, time.Now().Add(time.Hour)))
 	must(t, os.WriteFile(marker, nil, 0o644))
 	assert.OK(t, f.ci("wait", id).code == 0)

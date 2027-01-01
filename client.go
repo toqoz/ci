@@ -34,8 +34,9 @@ type request struct {
 	// Retried is true if a daemon has gone away or asked to try again.
 	Retried bool `json:"retried,omitempty"`
 
-	// Command is run, wait, logs, list, cancel, or stop. A daemon of any version
-	// understands stop, Force, and Restart.
+	// Command is run, wait, logs, list, cancel, hello, or stop. A daemon of any
+	// version understands stop, Force, and Restart. hello asks for the protocol of
+	// the daemon. One that does not know it answers with an error.
 	Command string `json:"command"`
 	// Force stops the daemon even if there are runs in the queue.
 	Force bool `json:"force,omitempty"`
@@ -58,6 +59,8 @@ type response struct {
 	Exit   *int   `json:"exit,omitempty"`
 	// Retry asks the client to connect again, because another daemon takes over.
 	Retry bool `json:"retry,omitempty"`
+	// Protocol is the answer to hello.
+	Protocol int `json:"protocol,omitempty"`
 }
 
 // programVersion identifies the program file. A new build has another size or
@@ -97,16 +100,25 @@ func (s *store) ask(req request) (int, error) {
 	// has stopped.
 	output.streams = req.Command == "logs"
 	failures := 0
-	var waiting time.Time // Since when the daemon asks to try again.
-	told := false
 	for {
 		conn, err := s.connect(req.Exe, req.Version)
 		if err != nil {
 			return exitFailed, err
 		}
 		started := time.Now()
-		last, err := output.exchange(conn, &req)
+		var last response
+		other, err := greet(conn)
 		conn.Close()
+		if err == nil {
+			if err := s.checkQueue(other); err != nil {
+				return exitFailed, err
+			}
+			if conn, err = s.connect(req.Exe, req.Version); err != nil {
+				return exitFailed, err
+			}
+			last, err = output.exchange(conn, &req)
+			conn.Close()
+		}
 		if output.err != nil {
 			return writeFailed(output.err), nil
 		}
@@ -115,20 +127,31 @@ func (s *store) ask(req request) (int, error) {
 		}
 		req.Retried = true
 		if err == nil {
-			// Another daemon takes over. If the current one is busy with a run,
-			// this can take a while.
-			if waiting.IsZero() {
-				waiting = time.Now()
-			} else if !told && time.Since(waiting) > 2*time.Second {
-				told = true
-				complain("waiting until another daemon replaces the current one")
-			}
+			// Another daemon takes over.
 		} else if time.Since(started) > time.Second {
 			failures = 0
 		} else if failures++; failures > maxFailures {
 			return exitFailed, fmt.Errorf("the daemon stops again and again (see %s)", filepath.Join(s.dir, daemonLog))
 		}
 		time.Sleep(pollInterval)
+	}
+}
+
+// greet returns the protocol of the daemon, or 0 if it does not know the command
+// hello. The daemon does not change anything. An error means that it went away.
+func greet(conn net.Conn) (int, error) {
+	// Without Exe, the daemon cannot start this program as its successor.
+	if err := json.NewEncoder(conn).Encode(request{Protocol: protocol, Command: "hello"}); err != nil {
+		return 0, err
+	}
+	for decoder := json.NewDecoder(conn); ; {
+		var part response
+		if err := decoder.Decode(&part); err != nil {
+			return 0, err
+		}
+		if part.Exit != nil {
+			return part.Protocol, nil
+		}
 	}
 }
 
@@ -250,6 +273,16 @@ func (s *store) stopCommand(restart, force bool) (message string, err error) {
 	exe, version := programVersion()
 	var reserved *os.File
 	if restart {
+		if conn, err := s.dial(); err == nil {
+			other, err := greet(conn)
+			conn.Close()
+			if err != nil {
+				return "", fmt.Errorf("the daemon does not answer: %w", err)
+			}
+			if err := s.checkQueue(other); err != nil {
+				return "", err
+			}
+		}
 		if reserved, err = s.reserve(); err != nil {
 			return "", err
 		}
