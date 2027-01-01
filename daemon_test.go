@@ -216,6 +216,36 @@ func TestDaemonRejectsOtherProtocol(t *testing.T) {
 	}
 }
 
+func TestOlderVersionDoesNotTakeQueue(t *testing.T) {
+	f, marker := newBlockedFixture(t)
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	pid := f.daemonPID()
+	// Without a queue, the older client waits for its turn.
+	older := f.replaceableRequest(protocol-1, "list")
+	assert.OK(t, f.ask(older).Retry)
+	older.Retried = true
+
+	// A run that enters the queue meanwhile keeps the daemon.
+	second := f.enqueue("--no-signoff")
+	restart := older
+	restart.Command, restart.Restart, restart.Force = "stop", true, true
+	for _, req := range []request{older, restart} {
+		answer := f.answer(req)
+		last := answer[len(answer)-1]
+		assert.OK(t, last.Exit != nil && *last.Exit == exitFailed)
+		assert.OK(t, string(answer[0].Stderr) == "ci: "+errQueueNeedsDaemon.Error()+"\n")
+	}
+	must(t, os.WriteFile(marker, nil, 0o644))
+	assert.OK(t, f.ci("wait", first).code == 0)
+	assert.OK(t, f.ci("wait", second).code == 0)
+	assert.OK(t, f.daemonPID() == pid)
+
+	// Once the queue is empty, it can replace the daemon.
+	assert.OK(t, f.ask(older).Retry)
+	assert.OK(t, gone(pid))
+}
+
 func TestDaemonRejectsClientWithoutItsProgram(t *testing.T) {
 	f := newFixture(t, oneStep("Step", "run: 'true'"))
 	assert.Require(t, f.run("--no-signoff").code == 0)
