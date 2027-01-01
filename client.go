@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -32,9 +34,14 @@ type request struct {
 	// Retried is true if a daemon has gone away or asked to try again.
 	Retried bool `json:"retried,omitempty"`
 
-	// Command is run, wait, logs, list, or cancel.
+	// Command is run, wait, logs, list, cancel, or stop. A daemon of any version
+	// understands stop, Force, and Restart.
 	Command string `json:"command"`
-	ID      int    `json:"id,omitempty"`
+	// Force stops the daemon even if there are runs in the queue.
+	Force bool `json:"force,omitempty"`
+	// Restart is true if the client starts another daemon afterwards.
+	Restart bool `json:"restart,omitempty"`
+	ID      int  `json:"id,omitempty"`
 	// GitDir is the current repository. It replaces a missing ID.
 	GitDir string `json:"git_dir,omitempty"`
 	Check  string `json:"check,omitempty"`
@@ -103,13 +110,13 @@ func (s *store) ask(req request) (int, error) {
 		}
 		req.Retried = true
 		if err == nil {
-			// The daemon has another version. If it is busy with a run and does
-			// not understand this client, this can take a while.
+			// Another daemon takes over. If the current one is busy with a run,
+			// this can take a while.
 			if waiting.IsZero() {
 				waiting = time.Now()
 			} else if !told && time.Since(waiting) > 2*time.Second {
 				told = true
-				complain("waiting for the current run, because the daemon has another version")
+				complain("waiting until another daemon replaces the current one")
 			}
 		} else if time.Since(started) > time.Second {
 			failures = 0
@@ -185,7 +192,7 @@ func (s *store) connect(exe, version string) (net.Conn, error) {
 		// If another client does the same, only one daemon stays. An old daemon
 		// can also be about to exit, so try again after a while.
 		if time.Since(started) > 200*time.Millisecond {
-			if err := s.startDaemon(exe, version, false); err != nil {
+			if err := s.startDaemon(exe, version, nil); err != nil {
 				return nil, err
 			}
 			started = time.Now()
@@ -209,9 +216,129 @@ func (s *store) dial() (net.Conn, error) {
 	return net.Dial("unix", socketName)
 }
 
-// startDaemon starts exe as a daemon that outlives the terminal. A successor
-// waits until the current daemon has exited.
-func (s *store) startDaemon(exe, version string, successor bool) error {
+// reserve takes the lock that a daemon needs to start. Whoever has it decides
+// which daemon is the next one. It returns nil if that takes too long.
+func (s *store) reserve() (*os.File, error) {
+	for deadline := time.Now().Add(connectTimeout); ; time.Sleep(10 * time.Millisecond) {
+		lock, err := lockFile(filepath.Join(s.dir, startLockName))
+		if lock != nil || err != nil || time.Now().After(deadline) {
+			return lock, err
+		}
+	}
+}
+
+// startCommand starts a daemon unless there is one.
+func (s *store) startCommand() (message string, err error) {
+	if conn, err := s.dial(); err == nil {
+		conn.Close()
+		return fmt.Sprintf("The daemon is already running (process %s)", s.daemonPID()), nil
+	}
+	conn, err := s.connect(programVersion())
+	if err != nil {
+		return "", err
+	}
+	conn.Close()
+	return fmt.Sprintf("Started the daemon (process %s)", s.daemonPID()), nil
+}
+
+// stopCommand stops the daemon and starts another one if restart is true. The new
+// one is a child of this process, so it has the environment of this shell even if
+// other clients also try to start one.
+func (s *store) stopCommand(restart, force bool) (message string, err error) {
+	exe, version := programVersion()
+	var reserved *os.File
+	if restart {
+		if reserved, err = s.reserve(); err != nil {
+			return "", err
+		}
+		if reserved == nil {
+			return "", errors.New("another daemon is starting; try again")
+		}
+		defer reserved.Close()
+	}
+	start := func() error {
+		if !restart {
+			return nil
+		}
+		err := s.startDaemon(exe, version, reserved)
+		reserved.Close() // The daemon has it now.
+		return err
+	}
+	pid, started, err := s.stopDaemon(request{
+		Protocol: protocol, Version: version, Exe: exe, Command: "stop", Restart: restart, Force: force,
+	}, start)
+	if err != nil {
+		return "", err
+	}
+	if !restart {
+		if pid == "" {
+			return "The daemon is not running", nil
+		}
+		return fmt.Sprintf("Stopped the daemon (process %s)", pid), nil
+	}
+	if !started {
+		if err := start(); err != nil {
+			return "", err
+		}
+	}
+	conn, err := s.connect(exe, version)
+	if err != nil {
+		return "", err
+	}
+	conn.Close()
+	return fmt.Sprintf("Started the daemon (process %s)", s.daemonPID()), nil
+}
+
+// stopDaemon asks the daemon to stop and waits until it has exited. It calls
+// accepted when the daemon has agreed. pid is empty if there was no daemon.
+func (s *store) stopDaemon(req request, accepted func() error) (pid string, called bool, err error) {
+	for deadline := time.Now().Add(connectTimeout); time.Now().Before(deadline); time.Sleep(pollInterval) {
+		conn, err := s.dial()
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("cannot connect to the daemon: %w", err)
+		}
+		defer conn.Close()
+		pid := s.daemonPID()
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			continue // It has exited meanwhile.
+		}
+		decoder := json.NewDecoder(conn)
+		var refusal []byte
+		for {
+			var part response
+			if err := decoder.Decode(&part); err != nil {
+				break
+			}
+			refusal = append(refusal, part.Stderr...)
+			if part.Exit == nil {
+				continue
+			}
+			if *part.Exit != exitOK {
+				return pid, false, errors.New(strings.TrimPrefix(strings.TrimSpace(string(refusal)), "ci: "))
+			}
+			if err := accepted(); err != nil {
+				return pid, true, err
+			}
+			io.Copy(io.Discard, conn) // The connection ends when it exits.
+			return pid, true, nil
+		}
+	}
+	return "", false, errors.New("the daemon does not answer")
+}
+
+// daemonPID returns the process ID of the daemon as text.
+func (s *store) daemonPID() string {
+	data, _ := os.ReadFile(filepath.Join(s.dir, lockName))
+	return strings.TrimSpace(string(data))
+}
+
+// startDaemon starts exe as a daemon that outlives the terminal. With the lock
+// from reserve, it is a successor: it waits until the current daemon has exited,
+// and no other daemon can start before it.
+func (s *store) startDaemon(exe, version string, reserved *os.File) error {
 	if exe == "" {
 		return errors.New("cannot start the daemon: the program file of ci is gone")
 	}
@@ -222,8 +349,9 @@ func (s *store) startDaemon(exe, version string, successor bool) error {
 	}
 	defer log.Close()
 	cmd := exec.Command(exe, daemonCommand, s.dir, exe, version)
-	if successor {
+	if reserved != nil {
 		cmd.Args = append(cmd.Args, "successor")
+		cmd.ExtraFiles = []*os.File{reserved} // It stays locked in the daemon.
 	}
 	cmd.Dir = s.dir
 	// Each run brings its own environment. The daemon must not keep that of the

@@ -98,6 +98,7 @@ func formatDuration(d time.Duration) string {
 type runner struct {
 	dir      string
 	env      []string
+	launcher launcher
 	groups   map[text]group
 	failFast bool
 	signals  <-chan os.Signal
@@ -174,7 +175,7 @@ type process struct {
 }
 
 // startStep starts a step. If that fails, wait returns the failure.
-func startStep(s step, dir string, env []string, output *os.File, store func(processGroup) error) *process {
+func startStep(s step, dir string, env []string, launcher launcher, output *os.File, store func(processGroup) error) *process {
 	p := &process{step: s, started: time.Now(), exited: make(chan struct{})}
 	if p.cmd, p.err = newCommand(s, dir, env); p.err != nil {
 		return p
@@ -189,7 +190,7 @@ func startStep(s step, dir string, env []string, output *os.File, store func(pro
 	// A timeout can stop everything in the group. The daemon has no terminal, so
 	// stdin stays empty, and it forwards the signals it receives.
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: p.group.ID}
-	if p.err = p.cmd.Start(); p.err != nil {
+	if p.err = launcher.start(p.cmd); p.err != nil {
 		p.group.release()
 		return p
 	}

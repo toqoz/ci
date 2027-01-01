@@ -161,7 +161,7 @@ func (r *runner) startJob(a *activeCheck, events chan<- event) {
 		j.process = &process{step: s, started: time.Now(), err: a.logErr}
 	} else {
 		fmt.Fprint(a.log, a.header(a.next))
-		j.process = startStep(s, r.dir, r.env, a.log, r.store)
+		j.process = startStep(s, r.dir, r.env, r.launcher, a.log, r.store)
 	}
 	if j.err != nil {
 		// Report this before another check can start.

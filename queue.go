@@ -86,6 +86,9 @@ func newRun(opts options) (*runRecord, error) {
 	for i, c := range newRunner(checks, nil, "", nil).checks {
 		r.Checks = append(r.Checks, c.record(logs[i], nil))
 	}
+	if r.Settings, err = ownSettings(); err != nil {
+		return nil, err
+	}
 	return r, nil
 }
 
@@ -288,7 +291,16 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		r.Groups = append(withoutGone(r.Groups), g)
 		return s.save(r)
 	}
-	t := tools{ctx: ctx, env: env, store: store}
+	var l launcher
+	if r.Settings != nil {
+		settings, problems, err := r.Settings.fit()
+		if err != nil {
+			return 0, err
+		}
+		r.Problems = append(r.Problems, problems...)
+		l = launcher{s.launcher, settings}
+	}
+	t := tools{ctx: ctx, env: env, store: store, launcher: l}
 	tree, err := s.checkout(t, r.GitDir, r.Commit)
 	if err != nil {
 		return 0, fmt.Errorf("cannot check out %.12s: %w", r.Commit, err)
@@ -302,6 +314,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 		return 0, err
 	}
 	run := newRunner(checks, conf.Groups, filepath.Join(tree, filepath.Dir(r.Config)), env)
+	run.launcher = l
 	run.failFast = r.FailFast
 	run.signals = signals
 	for _, c := range r.Checks {

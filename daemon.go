@@ -30,6 +30,8 @@ const (
 	// exits.
 	lockName  = "daemon.lock"
 	daemonLog = "daemon.log"
+	// startLockName is locked while a daemon starts. See store.reserve.
+	startLockName = "start.lock"
 )
 
 // daemon runs the queue and answers the clients. There is at most one for each
@@ -52,7 +54,23 @@ type daemon struct {
 	busy bool
 	// successor is the program that replaces this daemon after the current run.
 	successor, successorVersion string
+	// stopping is true once ci daemon stop or restart has stopped this daemon.
+	// The queue stays as it is.
+	stopping, restarting bool
+	// waiting is the number of requests that are not answered yet.
+	waiting int
+
+	// clients ends when ci daemon stop has stopped this daemon.
+	clients     context.Context
+	stopClients context.CancelCauseFunc
 }
+
+// errStopped is the answer to clients that wait when ci daemon stop takes effect.
+var errStopped = errors.New("the daemon was stopped before the run finished; any ci command starts it again")
+
+// exitTimeout is the time in which a daemon has to exit after the run that it
+// has to stop.
+const exitTimeout = time.Minute
 
 // runDaemon is the main function of the daemon. It returns at once if there is
 // another one, unless it is the successor of that one.
@@ -72,17 +90,30 @@ func runDaemon(args []string) error {
 	if err := os.Chdir(d.dir); err != nil {
 		return err
 	}
+	d.clients, d.stopClients = context.WithCancelCause(context.Background())
+	successor := len(args) > 3
+	var starting *os.File
 	var err error
-	for deadline := time.Now().Add(connectTimeout); ; time.Sleep(10 * time.Millisecond) {
+	if successor {
+		starting = os.NewFile(3, startLockName)
+		syscall.CloseOnExec(3)
+	} else if starting, err = lockFile(filepath.Join(d.dir, startLockName)); err != nil || starting == nil {
+		return err
+	}
+	for deadline := time.Now().Add(exitTimeout); ; time.Sleep(10 * time.Millisecond) {
 		if d.lock, err = lockFile(filepath.Join(d.dir, lockName)); err != nil {
 			return err
 		}
 		if d.lock != nil {
 			break
 		}
-		if len(args) == 3 || time.Now().After(deadline) {
+		if !successor || time.Now().After(deadline) {
 			return nil
 		}
+	}
+	starting.Close()
+	if d.launcher, err = installLauncher(d.exe, d.dir); err != nil {
+		return fmt.Errorf("cannot install %s: %w", launcherName, err)
 	}
 	if err := d.lock.Truncate(0); err != nil {
 		return err
@@ -165,6 +196,9 @@ func (d *daemon) loop() error {
 // none.
 func (d *daemon) next() (first *runRecord, err error) {
 	err = d.locked(func() error {
+		if d.stopping {
+			return nil // The main loop is about to receive a signal.
+		}
 		runs, err := d.all()
 		if err != nil {
 			return err
@@ -189,8 +223,19 @@ func (d *daemon) wakeUp() {
 }
 
 // leave exits after a signal. If there are runs in the queue, another daemon
-// goes on with them.
+// goes on with them, unless ci daemon stop or restart was the reason.
 func (d *daemon) leave() error {
+	d.mu.Lock()
+	stopping, restarting := d.stopping, d.restarting
+	d.mu.Unlock()
+	if stopping {
+		if !restarting {
+			d.dismissClients()
+		}
+		// After a restart, the clients ask the next daemon.
+		d.close()
+		return nil
+	}
 	err := d.locked(func() error {
 		runs, err := d.all()
 		if err != nil {
@@ -206,6 +251,21 @@ func (d *daemon) leave() error {
 		d.close()
 	}
 	return nil
+}
+
+// dismissClients ends the requests that wait for a run. Otherwise, the clients
+// would start another daemon. It does not wait long for a client that does not
+// read its answer.
+func (d *daemon) dismissClients() {
+	d.stopClients(errStopped)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		d.mu.Lock()
+		waiting := d.waiting
+		d.mu.Unlock()
+		if waiting == 0 {
+			return
+		}
+	}
 }
 
 // close lets another daemon start. Requests that this one still handles cannot
@@ -230,7 +290,15 @@ func (d *daemon) replacement() (exe, version string) {
 // returns false if that is not possible. Clients that lose their connection ask
 // the other daemon again.
 func (d *daemon) handOver(exe, version string) bool {
-	if err := d.startDaemon(exe, version, true); err != nil {
+	reserved, err := d.reserve()
+	if err == nil && reserved == nil {
+		err = errors.New("another daemon is starting")
+	}
+	if err == nil {
+		err = d.startDaemon(exe, version, reserved)
+		reserved.Close()
+	}
+	if err != nil {
 		complain("%v", err)
 		return false
 	}
@@ -297,18 +365,32 @@ func (d *daemon) serve(conn net.Conn) {
 		return
 	}
 	out := reply{encoder: json.NewEncoder(conn)}
+	if req.Command == "stop" {
+		code := exitOK
+		if err := d.stop(req.Restart, req.Force); err != nil {
+			code = exitFailed
+			out.complain("%v", err)
+		}
+		out.encoder.Encode(response{Exit: &code})
+		if code == exitOK {
+			io.Copy(io.Discard, conn) // Keep the connection until the daemon exits.
+		}
+		return
+	}
+	d.countWaiting(1)
+	defer d.countWaiting(-1)
 	if d.considerReplacement(req) {
 		out.encoder.Encode(response{Retry: true})
 		return
 	}
 	// The client sends nothing else, so reading ends when it exits.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(d.clients)
 	go func() {
 		io.Copy(io.Discard, conn)
 		cancel()
 	}()
 	code, err := d.answer(ctx, req, out)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && context.Cause(ctx) != errStopped {
 		return
 	}
 	if errors.Is(err, errClosed) {
@@ -319,6 +401,34 @@ func (d *daemon) serve(conn net.Conn) {
 		out.complain("%v", err)
 	}
 	out.encoder.Encode(response{Exit: &code})
+}
+
+func (d *daemon) countWaiting(change int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.waiting += change
+}
+
+// stop makes the daemon exit. Without force, it refuses if there are runs that
+// have not finished. With force, it stops the current run and leaves the others
+// in the queue.
+func (d *daemon) stop(restart, force bool) error {
+	return d.locked(func() error {
+		runs, err := d.all()
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(runs, func(r *runRecord) bool { return r.State != finished })
+		if i >= 0 && !force {
+			return fmt.Errorf("run %d is %s; wait for it, cancel it, or use --force to stop it", runs[i].ID, runs[i].State)
+		}
+		d.stopping, d.restarting, d.closing = true, restart, true
+		select {
+		case d.quit <- syscall.SIGTERM:
+		default: // There is a signal already.
+		}
+		return nil
+	})
 }
 
 // considerReplacement lets the program of a client replace the daemon if it is

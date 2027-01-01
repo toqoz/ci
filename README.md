@@ -141,6 +141,9 @@ ci wait
 | `ci logs [ID] [--check NAME] [-f]` | Print the output of all checks, or of one. With `-f`, follow it until the checks finish. |
 | `ci list` | List the queued and running runs and the 20 that finished last, in the order in which they were queued. |
 | `ci cancel ID` | Remove a run from the queue, or stop it if it is running. |
+| `ci daemon start` | Start the daemon. Other commands do this on demand. See [The daemon](#the-daemon). |
+| `ci daemon stop [--force]` | Stop the daemon. |
+| `ci daemon restart [--force]` | Start the daemon again, with this version of `ci` and in this environment. |
 
 Without `ID`, `ci wait` and `ci logs` use the run that was queued last in the current repository, even if that happened in another working tree of it.
 To be sure that you wait for the run you queued, pass the ID: `id=$(ci) && ci wait "$id"`.
@@ -205,17 +208,34 @@ The first process of each group is a small shell named `ci-guard`. `ci` uses it 
 
 A run has the environment variables of the shell in which you queued it, except those that tell git which repository to use, such as `GIT_DIR`.
 Until the run finishes, `ci` keeps them in a file that only you can read.
-Resource limits (`ulimit`), the umask, and restrictions such as a sandbox come from the shell that started the daemon instead. If they are wrong, stop the daemon, and run `ci list` in another shell.
+
+A run also has the umask and the soft resource limits (`ulimit -S`) of that shell. The daemon applies them to each program of the run, and to `git` and `gh`.
+It cannot exceed its own hard limits. If a soft limit is higher than that, the run has the hard limit of the daemon instead, and `ci wait` prints which one. This does not make the run fail.
+
+### Where a run executes
+
+**A run executes in the environment of the daemon, not in that of the shell that queued it.** Apart from the variables, the umask, and the soft limits above, everything that a process inherits comes from the process that started the daemon. This includes a sandbox, hard limits, and access to a keychain or a login session.
+
+- If the first `ci` command runs in a sandbox, the daemon and all later runs are in that sandbox too, whoever queues them.
+- If the daemon runs outside a sandbox, a run that you queue from inside executes outside. `ci` does not isolate runs, so **do not rely on a sandbox around `ci` to restrict the steps**. To prevent this, deny access to the state directory in the sandbox.
+
+To choose the environment, run `ci daemon restart` in a shell that has it. A daemon that another one starts, for example for a new version of `ci`, keeps the environment of the old one.
 
 ### The daemon
 
-You do not have to know about the daemon in daily use. It keeps nothing only in memory, so it can stop at any time:
+You do not have to start the daemon, but you can control it:
+
+- `ci daemon start` starts it in the background and returns. If it is already running, even with another version of `ci`, this does nothing.
+- `ci daemon stop` stops it. If a run is active or in the queue, `ci` refuses and exits with 1. With `--force`, it stops the current run as `ci cancel` does, and the other runs stay in the queue. Every `ci wait` and `ci logs -f` ends with 1, unless its run has finished. The next `ci` command that uses the queue starts the daemon again and continues.
+- `ci daemon restart` stops it in the same way, with the same `--force`, and then starts this version of `ci` in this environment. The queue continues at once, and a `ci wait` goes on. If the daemon is not running, this starts it.
+
+The daemon keeps nothing only in memory, so it can also stop at any other time:
 
 - **It is killed, or the machine restarts.** The current run counts as interrupted. The next `ci` command starts another daemon, which first stops what is left of that run, including steps and requests to GitHub, and then continues with the queue. A `ci wait` or `ci logs -f` that is still running does this at once and goes on. If there is none, nothing happens until you run `ci` again, because nothing else watches the daemon.
 - **It receives `SIGTERM`.** It stops the current run and exits. If there are runs in the queue, another daemon starts and continues with them.
 - **You run another version of `ci`.** That version replaces the daemon. If a run is active, the old daemon finishes it first and answers meanwhile. If the two versions cannot talk to each other, the command waits until then. `ci` compares the path, the size, and the modification time of the program file, so a new build also counts as another version.
 
-To stop the daemon, cancel the runs in the queue, and then run `kill "$(cat ~/.local/state/ci/daemon.lock)"`. It also exits if you delete the state directory.
+The daemon also exits if you delete the state directory.
 
 ### Where files are
 
@@ -228,6 +248,8 @@ Everything is in `$XDG_STATE_HOME/ci`. The default is `~/.local/state/ci`, on ma
 | `worktrees/<repository>-<hash>/` | The working tree in which `ci` runs the commits of one repository. |
 | `daemon.sock` | The socket on which the daemon answers the `ci` commands. |
 | `daemon.lock` | The process ID of the daemon, which keeps the file locked. |
+| `start.lock` | Locked while a daemon starts. |
+| `ci-launch` | The program of the daemon, as a link or a copy. It applies the umask and the limits, and then becomes the program of the step. It stays usable if you update `ci` during a run. |
 | `daemon.log` | Problems that the daemon could not store in a run. |
 
 `ci` keeps the 50 runs that finished last and deletes older ones. It does not delete a run while `ci wait` or `ci logs` uses it.

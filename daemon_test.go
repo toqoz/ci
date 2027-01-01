@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -208,4 +209,120 @@ func TestQueuesOnceIfAskedAgain(t *testing.T) {
 		must(t, s.add(r, nil))
 		assert.OK(t, r.ID == 1)
 	}
+}
+
+func TestDaemonStart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	got := f.ci("daemon", "start")
+	pid := f.daemonPID()
+	assert.OK(t, got == outcome{stdout: "Started the daemon (process " + strconv.Itoa(pid) + ")\n"})
+	got = f.ci("daemon", "start")
+	assert.OK(t, got == outcome{stdout: "The daemon is already running (process " + strconv.Itoa(pid) + ")\n"})
+	assert.OK(t, f.daemonPID() == pid)
+}
+
+func TestDaemonStop(t *testing.T) {
+	t.Parallel()
+	f, _ := newBlockedFixture(t)
+	got := f.ci("daemon", "stop")
+	assert.OK(t, got == outcome{stdout: "The daemon is not running\n"})
+	assert.OK(t, !f.daemonActive())
+	f.ci("daemon", "start")
+	pid := strconv.Itoa(f.daemonPID())
+	got = f.ci("daemon", "stop")
+	assert.OK(t, got == outcome{stdout: "Stopped the daemon (process " + pid + ")\n"})
+	assert.OK(t, !f.daemonActive())
+
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	second := f.enqueue("--no-signoff")
+	step := f.pid()
+	for _, name := range []string{"stop", "restart"} {
+		got = f.ci("daemon", name)
+		assert.OK(t, got == outcome{code: 1, stderr: "ci: run 1 is running; wait for it, cancel it, or use --force to stop it\n"})
+	}
+	assert.OK(t, f.record(first).State == running)
+
+	// The clients end instead of starting another daemon.
+	wait := func(id string) (*exec.Cmd, func() string) {
+		cmd, _, stderr := f.command(".", "wait", id)
+		must(t, cmd.Start())
+		return cmd, stderr.String
+	}
+	waitFirst, _ := wait(first)
+	waitSecond, message := wait(second)
+	time.Sleep(500 * time.Millisecond) // Let them connect.
+	assert.OK(t, f.ci("daemon", "stop", "--force").code == 0)
+	assert.OK(t, gone(step))
+	waitFirst.Wait()
+	waitSecond.Wait()
+	assert.OK(t, waitFirst.ProcessState.ExitCode() == 143)
+	assert.OK(t, waitSecond.ProcessState.ExitCode() == 1)
+	assert.OK(t, message() == "ci: the daemon was stopped before the run finished; any ci command starts it again\n")
+	assert.OK(t, !f.daemonActive())
+	assert.OK(t, f.record(first).State == finished && f.record(second).State == queued)
+
+	// The queue goes on with the next daemon.
+	must(t, os.Remove(filepath.Join(f.tree(), "ready")))
+	assert.OK(t, f.ci("daemon", "start").code == 0)
+	f.waitReady()
+	assert.OK(t, f.record(second).State == running)
+}
+
+func TestDaemonRestart(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Step", `run: if [ -n "$SLOW" ]; then touch ready; sleep 60; fi; ulimit -H -c`))
+	// Without a daemon, it is a start.
+	got := f.inShell("ulimit -c 0", "daemon", "restart")
+	old := f.daemonPID()
+	assert.OK(t, got == outcome{stdout: "Started the daemon (process " + strconv.Itoa(old) + ")\n"})
+
+	f.setenv("SLOW", "1")
+	f.enqueue("--no-signoff")
+	f.waitReady()
+	f.setenv("SLOW", "")
+	id := f.enqueue("--no-signoff")
+	// These clients also try to start a daemon when they lose the old one. Only
+	// the daemon of ci daemon restart may have its environment.
+	var waiting []*exec.Cmd
+	for range 8 {
+		cmd, _, _ := f.command(".", "wait", id)
+		must(t, cmd.Start())
+		waiting = append(waiting, cmd)
+	}
+	time.Sleep(500 * time.Millisecond)
+	got = f.inShell("ulimit -c 7", "daemon", "restart", "--force")
+	hard, err := exec.Command("/bin/sh", "-c", "ulimit -H -c").Output()
+	must(t, err)
+	assert.OK(t, got.code == 0 && f.daemonPID() != old)
+	for _, cmd := range waiting {
+		cmd.Wait()
+		assert.OK(t, cmd.ProcessState.ExitCode() == 0)
+	}
+	if strings.TrimSpace(string(hard)) != "0" {
+		assert.OK(t, strings.Contains(f.ci("logs", id).stdout, "] Step\n7\n"))
+	}
+	assert.OK(t, *f.record("1").ExitCode == 143)
+}
+
+func TestDaemonRestartUsesNewProgram(t *testing.T) {
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	f.ci("daemon", "start")
+	other := f.otherVersion()
+	assert.OK(t, strings.HasPrefix(other.ci("daemon", "start").stdout, "The daemon is already running"))
+	assert.OK(t, other.ci("daemon", "restart").code == 0)
+	exe, err := filepath.EvalSymlinks(other.exe)
+	must(t, err)
+	assert.OK(t, other.daemonExe() == exe)
+}
+
+func TestInvalidDaemonCommand(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	for _, args := range [][]string{{}, {"x"}, {"start", "--force"}, {"stop", "1"}, {"restart", "--x"}} {
+		got := f.ci(append([]string{"daemon"}, args...)...)
+		assert.OK(t, got.code == 2 && got.stdout == "" && strings.HasSuffix(got.stderr, "(see ci --help)\n"))
+	}
+	assert.OK(t, f.ci("daemon", "--help").code == 0 && !f.daemonActive())
 }

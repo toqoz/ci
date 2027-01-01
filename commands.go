@@ -77,7 +77,13 @@ func (s *store) follow(ctx context.Context, id int, f func(*runRecord) (bool, er
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			// The run can have finished just before the daemon stops.
+			if r, err := s.load(id); err == nil && context.Cause(ctx) == errStopped {
+				if done, err := f(r); done || err != nil {
+					return err
+				}
+			}
+			return context.Cause(ctx)
 		case <-time.After(pollInterval):
 		}
 	}

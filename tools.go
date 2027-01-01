@@ -22,6 +22,8 @@ type tools struct {
 	// store is nil in a client. In the daemon, every program runs in a process
 	// group that store has stored, as the steps do.
 	store func(processGroup) error
+	// launcher applies the settings of the run.
+	launcher launcher
 }
 
 // clientTools returns the tools for a client. They have its environment.
@@ -71,7 +73,11 @@ func (t tools) output(dir, name string, args ...string) ([]byte, error) {
 			return nil
 		}
 	}
-	if err := cmd.Run(); err != nil {
+	err = t.launcher.start(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
+	if err != nil {
 		if t.ctx.Err() != nil {
 			return nil, fmt.Errorf("%s: %w", name, context.Cause(t.ctx))
 		}

@@ -20,6 +20,9 @@ const usage = `Usage:
   ci logs [ID] [--check NAME] [-f]    print the output of a run; -f follows it
   ci list                             list queued, running, and recent runs
   ci cancel ID                        remove a run from the queue or stop it
+  ci daemon start                     start the daemon, which other commands do on demand
+  ci daemon stop [--force]            stop the daemon; --force stops the current run
+  ci daemon restart [--force]         start the daemon again in this environment
 
 Without ID, wait and logs use the last run that was queued in this repository.
 
@@ -109,6 +112,9 @@ func run(args []string) int {
 	// inherit that.
 	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 
+	if len(args) > 0 && args[0] == launchCommand {
+		launch(args[1:])
+	}
 	if len(args) > 0 && args[0] == daemonCommand {
 		if err := runDaemon(args[1:]); err != nil {
 			complain("%v", err)
@@ -136,6 +142,8 @@ func dispatch(args []string) (int, error) {
 		switch args[0] {
 		case "wait", "logs", "list", "cancel":
 			return runSubcommand(args[0], args[1:])
+		case "daemon":
+			return runDaemonSubcommand(args[1:])
 		}
 	}
 	opts, err := parseOptions(args)
@@ -231,6 +239,48 @@ func runSubcommand(name string, args []string) (int, error) {
 		return exitFailed, err
 	}
 	return s.ask(req)
+}
+
+func runDaemonSubcommand(args []string) (int, error) {
+	if len(args) == 0 {
+		return exitUsage, seeHelp(errors.New("daemon needs start, stop, or restart"))
+	}
+	name := args[0]
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	var force bool
+	switch name {
+	case "start":
+	case "stop", "restart":
+		flags.BoolVar(&force, "force", false, "")
+	case "--help", "-help", "-h":
+		return exitOK, flag.ErrHelp
+	default:
+		return exitUsage, seeHelp(fmt.Errorf("unknown command daemon %q", name))
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		return exitUsage, seeHelp(err)
+	}
+	if flags.NArg() > 0 {
+		return exitUsage, seeHelp(fmt.Errorf("unexpected argument %q", flags.Arg(0)))
+	}
+	s, err := openStore()
+	if err != nil {
+		return exitFailed, err
+	}
+	message := ""
+	if name == "start" {
+		message, err = s.startCommand()
+	} else {
+		message, err = s.stopCommand(name == "restart", force)
+	}
+	if err != nil {
+		return exitFailed, err
+	}
+	if _, err := fmt.Println(message); err != nil {
+		return writeFailed(err), nil
+	}
+	return exitOK, nil
 }
 
 func printChecks(checks []check) error {

@@ -52,6 +52,8 @@ type runRecord struct {
 	FailFast   bool     `json:"fail_fast,omitempty"`
 	// Signoff has the meaning of options.signoff.
 	Signoff *bool `json:"signoff,omitempty"`
+	// Settings are those of the shell that queued the run.
+	Settings *processSettings `json:"settings,omitempty"`
 
 	State    runState   `json:"state"`
 	QueuedAt time.Time  `json:"queued_at"`
@@ -118,6 +120,10 @@ type store struct {
 	// closed is true once this daemon must not change anything anymore, because
 	// another one can start.
 	closed bool
+	// closing is true once the daemon adds nothing to the queue anymore.
+	closing bool
+	// launcher is the program for processSettings.
+	launcher string
 }
 
 func openStore() (*store, error) {
@@ -223,6 +229,9 @@ func (s *store) save(r *runRecord) error {
 // add queues a run and sets its ID.
 func (s *store) add(r *runRecord, env []string) error {
 	return s.locked(func() error {
+		if s.closing {
+			return errClosed
+		}
 		ids, err := s.ids()
 		if err != nil {
 			return err

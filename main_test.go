@@ -21,7 +21,7 @@ import (
 // TestMain lets the tests run this binary as ci.
 func TestMain(m *testing.M) {
 	// A daemon starts without environment variables.
-	if os.Getenv("CI_TEST_RUN_MAIN") != "" || len(os.Args) > 1 && os.Args[1] == daemonCommand {
+	if os.Getenv("CI_TEST_RUN_MAIN") != "" || len(os.Args) > 1 && slices.Contains([]string{daemonCommand, launchCommand}, os.Args[1]) {
 		main()
 	}
 	os.Exit(m.Run())
