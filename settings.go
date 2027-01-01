@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -196,21 +198,36 @@ func tryLaunch(args []string) error {
 // launcherName is the file of ci in the state directory that starts programs.
 const launcherName = "ci-launch"
 
-// installLauncher makes the program file of the daemon available under a path
-// that stays while the daemon runs, even if someone deletes or replaces ci.
+// installLauncher copies the program file of the daemon to a path that stays
+// while the daemon runs, even if someone deletes or replaces ci. A link is not
+// enough: if another process adds or removes a link to a file, macOS sometimes
+// kills a program that is just starting from it.
 func installLauncher(exe, dir string) (string, error) {
 	path := filepath.Join(dir, launcherName)
+	if same, err := sameContent(exe, path); err != nil || same {
+		return path, err // The system has already checked this file.
+	}
 	temporary := path + ".new"
 	if err := os.RemoveAll(temporary); err != nil {
 		return "", err
 	}
-	if os.Link(exe, temporary) != nil {
-		// It is on another file system, or the system does not allow a link.
-		if err := copyProgram(exe, temporary); err != nil {
-			return "", err
-		}
+	if err := copyProgram(exe, temporary); err != nil {
+		return "", err
 	}
 	return path, os.Rename(temporary, path)
+}
+
+// sameContent reports whether installed is an independent copy of exe.
+func sameContent(exe, installed string) (bool, error) {
+	a, err := os.ReadFile(exe)
+	if err != nil {
+		return false, err
+	}
+	b, err := os.ReadFile(installed)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && bytes.Equal(a, b) && !sameFile(exe, installed), err
 }
 
 func copyProgram(from, to string) error {

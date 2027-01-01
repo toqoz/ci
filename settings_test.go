@@ -117,3 +117,37 @@ func TestCopyProgram(t *testing.T) {
 	must(t, err)
 	assert.OK(t, string(data) == "program" && fmt.Sprint(info.Mode()) == "-rwx------")
 }
+
+func TestLauncherIsIndependentFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "ci")
+	must(t, os.WriteFile(exe, []byte("one"), 0o700))
+	stat := func(path string) os.FileInfo {
+		info, err := os.Stat(path)
+		must(t, err)
+		return info
+	}
+	path, err := installLauncher(exe, dir)
+	must(t, err)
+	first := stat(path)
+	assert.OK(t, !os.SameFile(stat(exe), first))
+
+	// The same program does not need a new file.
+	_, err = installLauncher(exe, dir)
+	must(t, err)
+	assert.OK(t, os.SameFile(first, stat(path)))
+
+	// Another program does, and so does a link to the program.
+	must(t, os.WriteFile(exe, []byte("two"), 0o700))
+	_, err = installLauncher(exe, dir)
+	must(t, err)
+	data, err := os.ReadFile(path)
+	must(t, err)
+	assert.OK(t, string(data) == "two" && !os.SameFile(first, stat(path)))
+	must(t, os.Remove(path))
+	must(t, os.Link(exe, path))
+	_, err = installLauncher(exe, dir)
+	must(t, err)
+	assert.OK(t, !os.SameFile(stat(exe), stat(path)))
+}
