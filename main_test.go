@@ -83,16 +83,23 @@ func (f *fixture) useState(dir string) {
 			if pid := f.daemonPID(); pid > 1 && f.daemonActive() {
 				syscall.Kill(pid, syscall.SIGTERM)
 			}
-			return !f.daemonActive()
+			// A successor has the first lock until it has the second one.
+			return !f.locked(startLockName) && !f.locked(lockName)
 		}))
 	})
 }
 
 func (f *fixture) daemonActive() bool {
-	if _, err := os.Stat(filepath.Join(f.store.dir, lockName)); err != nil {
+	return f.locked(lockName)
+}
+
+// locked reports whether a process has locked a file in the state directory.
+func (f *fixture) locked(name string) bool {
+	path := filepath.Join(f.store.dir, name)
+	if _, err := os.Stat(path); err != nil {
 		return false
 	}
-	lock, err := lockFile(filepath.Join(f.store.dir, lockName))
+	lock, err := lockFile(path)
 	must(f.t, err)
 	if lock == nil {
 		return true
