@@ -714,6 +714,7 @@ func TestInvalidConfig(t *testing.T) {
 
 		// The keys of earlier versions.
 		"groups:\n  g: {concurrency: 1}\n" + valid: "ci.yaml: line 1: field groups not found (use pools instead, with slots for concurrency)\n",
+		"pools:\n  g: {concurrency: 1}\n" + valid:  "ci.yaml: line 2: field concurrency not found (use slots instead)\n",
 		valid + "    group: g\n":                   "ci.yaml: line 6: field group not found (use the key use instead)\n",
 
 		valid + "---\n" + valid: "only one YAML document is allowed",

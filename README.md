@@ -122,9 +122,20 @@ A check with `use` takes one slot of each pool that it names, before its first s
 `ci` starts checks in the order you write them. If a pool of a check has no free slot, the check waits and later checks can start before it. If several slots are free, the check gets the first one.
 
 The steps get the slot in a variable with the name of the pool in upper case and `_` for `-`. For example, the steps of `ios` above have `CI_SLOT_SIMULATOR=my-iphone`, and those of `server` have `CI_SLOT_BUILD=1` or `CI_SLOT_BUILD=2`. `run.json` has the slots of each check as well.
+The variable replaces one with the same name from your shell. `env` of a step can override it, and then the step sees that value instead of the slot of the check.
 
 The name of a pool can have `a-z`, `0-9`, `-`, and `_`, and the name of a slot letters, digits, `.`, `-`, and `_`. A slot can only be in one pool. A check that names an undefined pool and a pool that no check uses are errors.
 Runs execute one at a time, so a slot is never used by two runs, even if two repositories use the same name.
+
+Pools replace the groups of earlier versions. The old keys are errors, so change them in `ci.yaml`:
+
+| Before | Now |
+| --- | --- |
+| `groups:` | `pools:` |
+| `concurrency: 2` in a group | `slots: 2` in the pool |
+| `group: build` in a check | `use: build` |
+
+The name of a group could have any characters. If yours has others than those above, rename it.
 
 Checks share the working tree, so checks that run at the same time must not write to the same files. To keep two checks apart, put them in a pool with `slots: 1`.
 

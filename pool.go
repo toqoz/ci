@@ -193,6 +193,8 @@ func explainOldKey(message, goType string) error {
 		message += " (use pools instead, with slots for concurrency)"
 	case goType == "main.check" && strings.HasSuffix(message, "field group not found"):
 		message += " (use the key use instead)"
+	case goType == "main.pool" && strings.HasSuffix(message, "field concurrency not found"):
+		message += " (use slots instead)"
 	}
 	return errors.New(message)
 }
