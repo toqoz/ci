@@ -15,32 +15,32 @@ import (
 // waitFor is a shell function that waits for files, for 10 seconds at most.
 const waitFor = `wait_for() { for f; do n=0; while [ ! -e "$f" ]; do n=$((n+1)); [ $n -lt 500 ] || exit 9; sleep 0.02; done; done; }; `
 
-// parallelConfig returns a config with checks in one group, each with one step.
+// parallelConfig returns a config whose checks share one pool, each with one step.
 // checks alternates names and scripts. A step has the name of its check. The
 // scripts can call wait_for. More checks can follow.
 func parallelConfig(limit int, checks ...string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "groups:\n  g:\n    concurrency: %d\nchecks:\n", limit)
+	fmt.Fprintf(&b, "pools:\n  g:\n    slots: %d\nchecks:\n", limit)
 	for i := 0; i < len(checks); i += 2 {
-		b.WriteString(groupedCheck(checks[i], "run: |\n          "+waitFor+checks[i+1]))
+		b.WriteString(pooledCheck(checks[i], "run: |\n          "+waitFor+checks[i+1]))
 	}
 	return b.String()
 }
 
-// groupedCheck returns another check for parallelConfig. body has the keys of
+// pooledCheck returns another check for parallelConfig. body has the keys of
 // its step other than the name.
-func groupedCheck(name, body string) string {
-	return fmt.Sprintf("  - name: %[1]s\n    group: g\n    steps:\n      - name: %[1]s\n        %[2]s\n", name, body)
+func pooledCheck(name, body string) string {
+	return fmt.Sprintf("  - name: %[1]s\n    use: g\n    steps:\n      - name: %[1]s\n        %[2]s\n", name, body)
 }
 
-func TestChecksWithoutGroupRunConcurrently(t *testing.T) {
+func TestChecksWithoutPoolRunConcurrently(t *testing.T) {
 	t.Parallel()
-	// Every check waits for all of the others. The one in the group does not
+	// Every check waits for all of the others. The one with a pool does not
 	// take a slot from them.
 	f := newFixture(t, `
-groups: {one: {concurrency: 1}}
+pools: {one: {slots: 1}}
 checks:
-  - {name: A, group: one, steps: [{name: s, run: '`+waitFor+`touch a; wait_for b c d'}]}
+  - {name: A, use: one, steps: [{name: s, run: '`+waitFor+`touch a; wait_for b c d'}]}
   - {name: B, steps: [{name: s, run: '`+waitFor+`touch b; wait_for a c d'}]}
   - {name: C, steps: [{name: s, run: '`+waitFor+`touch c; wait_for a b d'}]}
   - {name: D, steps: [{name: s, run: '`+waitFor+`touch d; wait_for a b c'}]}
@@ -49,16 +49,16 @@ checks:
 	assert.OK(t, got.code == 0)
 }
 
-func TestFullGroupDoesNotHoldBackOthers(t *testing.T) {
+func TestFullPoolDoesNotHoldBackOthers(t *testing.T) {
 	t.Parallel()
 	// B has to wait for A, which has to wait for C and D.
 	f := newFixture(t, parallelConfig(1, "A", "wait_for c d; test ! -e b", "B", "touch b")+`
   - {name: C, steps: [{name: s, run: touch c}]}
-  - {name: D, group: h, steps: [{name: s, run: touch d}]}
+  - {name: D, use: h, steps: [{name: s, run: touch d}]}
 `)
 	config, err := os.ReadFile(filepath.Join(f.repo, "ci.yaml"))
 	must(t, err)
-	f.write("ci.yaml", strings.Replace(string(config), "groups:\n", "groups:\n  h: {concurrency: 1}\n", 1))
+	f.write("ci.yaml", strings.Replace(string(config), "pools:\n", "pools:\n  h: {slots: 1}\n", 1))
 	got := f.run()
 	assert.OK(t, got.code == 0)
 }
@@ -121,9 +121,9 @@ func TestParallelFailFast(t *testing.T) {
 		"timeout": "run: sleep 60\n        timeout: 2s",
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newFixture(t, parallelConfig(2, "Slow", slow)+groupedCheck("Bad", bad+`
+			f := newFixture(t, parallelConfig(2, "Slow", slow)+pooledCheck("Bad", bad+`
       - {name: Same check, run: touch reached}`)+
-				groupedCheck("Later", "run: touch reached"))
+				pooledCheck("Later", "run: touch reached"))
 			started := time.Now()
 			got := f.run("--fail-fast")
 			assert.OK(t, time.Since(started) < 30*time.Second)
@@ -143,8 +143,8 @@ func TestParallelFailFast(t *testing.T) {
 func TestParallelFailFastWhenStepCannotStart(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, parallelConfig(3, "Slow", "sleep 60")+
-		groupedCheck("Bad", "run: [ci-test-no-such-command]")+
-		groupedCheck("Later", "run: touch reached"))
+		pooledCheck("Bad", "run: [ci-test-no-such-command]")+
+		pooledCheck("Later", "run: touch reached"))
 	got := f.run("--fail-fast")
 	assert.OK(t, got.code == 1)
 	assert.OK(t, !f.exists("reached"))
@@ -194,18 +194,18 @@ func TestParallelFailFastStopsOthersWhenTimeoutFires(t *testing.T) {
 	t.Parallel()
 	// Stubborn needs the whole grace period to stop after its timeout.
 	f := newFixture(t, `
-groups:
-  g: {concurrency: 3}
+pools:
+  g: {slots: 3}
 checks:
-  - {name: Stubborn, group: g, steps: [{name: s, run: trap '' TERM; sleep 60, timeout: 1s}]}
-  - {name: Slow, group: g, steps: [{name: s, run: sleep 60}]}
-  - {name: Short, group: g, steps: [{name: s, run: sleep 3}]}
-  - {name: Later, group: g, steps: [{name: s, run: touch reached}]}
+  - {name: Stubborn, use: g, steps: [{name: s, run: trap '' TERM; sleep 60, timeout: 3s}]}
+  - {name: Slow, use: g, steps: [{name: s, run: sleep 60}]}
+  - {name: Short, use: g, steps: [{name: s, run: sleep 7}]}
+  - {name: Later, use: g, steps: [{name: s, run: touch reached}]}
 `)
 	got := f.run("--fail-fast")
 	assert.OK(t, got.code == 1)
 	assert.OK(t, !f.exists("reached"))
-	assert.OK(t, matches(`^  failed +Stubborn .*\n  timeout +s .*  after 1s$`, got.stdout))
+	assert.OK(t, matches(`^  failed +Stubborn .*\n  timeout +s .*  after 3s$`, got.stdout))
 	assert.OK(t, matches(`^  interrupted +Slow `, got.stdout))
 	assert.OK(t, matches(`^  interrupted +Short `, got.stdout))
 	assert.OK(t, matches(`^  not run +Later `, got.stdout))

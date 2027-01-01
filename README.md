@@ -13,7 +13,7 @@ It is a single executable that works with any language or framework, because eac
 - It does not run uncommitted changes. It runs a commit, in a working tree of its own.
 - It does not copy ignored files, such as `.env` or `node_modules`, from your working tree, and it does not install dependencies. See [Ignored files](#ignored-files).
 - It does not run anything on other machines, or anything that is not in the queue. The queue has no priorities.
-- It does not set `CI` or any other environment variable. If a step needs one, set it in `env`.
+- It does not set `CI` or any other environment variable, except for the slots of [pools](#pools). If a step needs one, set it in `env`.
 
 ## Install
 
@@ -43,24 +43,24 @@ Signoff also needs an authenticated [GitHub CLI](https://cli.github.com/).
 Put `ci.yaml` in the root of your repository:
 
 ```yaml
-groups:
+pools:
   simulator:
-    concurrency: 1
+    slots: [my-iphone]
   build:
-    concurrency: 2
+    slots: 2
 
 checks:
   - name: ios
-    group: simulator
+    use: simulator
     steps:
       - name: build
         run: ios/build.sh
       - name: test
-        run: ios/test.sh
+        run: ios/test.sh "$CI_SLOT_SIMULATOR"
         timeout: 10m
 
   - name: server
-    group: build
+    use: build
     steps:
       - name: test
         run: ["cargo", "test", "--workspace"]
@@ -87,7 +87,7 @@ checks:
 | --- | --- | --- |
 | `name` | yes | A name that no other check uses, ignoring case. |
 | `steps` | yes | A list with at least one step. |
-| `group` | no | The name of an entry in `groups`. See [Limit concurrency](#limit-concurrency). |
+| `use` | no | The name of an entry in `pools`, or a list of names. See [Pools](#pools). |
 | `signoff` | no | `false` keeps `ci` from setting a commit status for this check. The default is `true`. See [Sign off a commit](#sign-off-a-commit). |
 
 Each step accepts these keys:
@@ -106,18 +106,27 @@ When `run` is a list and `env` sets `PATH`, `ci` looks for the program in that `
 
 An unknown key, a key without a value, and a value of the wrong type are errors.
 
-### Limit concurrency
+### Pools
 
-All checks of a run execute at the same time unless you put them in a group.
-`groups` is an optional map from a group name to its settings. The only setting is `concurrency`, which is required: an integer of 1 or more.
-Checks with the same `group` never run more than `concurrency` at a time. Groups do not affect each other, and checks without a `group` have no limit.
+All checks of a run execute at the same time unless they have to share something. A pool is something that only a limited number of checks can use at once, such as a device, or the processors during a build.
+`pools` is an optional map from the name of a pool to its settings. The only setting is `slots`, which is required:
 
-`ci` starts checks in the order you write them. If the group of a check is full, the check waits and later checks can start before it.
-A check occupies its place in the group from its first step to its last.
+| `slots` | Meaning |
+| --- | --- |
+| An integer of 1 or more | This many checks can use the pool at the same time. |
+| A list of names | The same, but each slot is a different thing, and a check has to know which one it has. |
 
-A check that names an undefined group and a group that no check uses are errors. Group names are case-sensitive.
+`ci` only hands out the names. It does not create or look at what they stand for.
 
-Checks share the working tree, so checks that run at the same time must not write to the same files. To keep two checks apart, put them in a group with `concurrency: 1`.
+A check with `use` takes one slot of each pool that it names, before its first step, and returns them after its last. It takes all of them at once and never waits while it holds one, so checks cannot block each other. Checks without `use` have no limit.
+`ci` starts checks in the order you write them. If a pool of a check has no free slot, the check waits and later checks can start before it. If several slots are free, the check gets the first one.
+
+The steps get the slot in a variable with the name of the pool in upper case and `_` for `-`. For example, the steps of `ios` above have `CI_SLOT_SIMULATOR=my-iphone`, and those of `server` have `CI_SLOT_BUILD=1` or `CI_SLOT_BUILD=2`. `run.json` has the slots of each check as well.
+
+The name of a pool can have `a-z`, `0-9`, `-`, and `_`, and the name of a slot letters, digits, `.`, `-`, and `_`. A slot can only be in one pool. A check that names an undefined pool and a pool that no check uses are errors.
+Runs execute one at a time, so a slot is never used by two runs, even if two repositories use the same name.
+
+Checks share the working tree, so checks that run at the same time must not write to the same files. To keep two checks apart, put them in a pool with `slots: 1`.
 
 ## Run
 
@@ -172,7 +181,7 @@ A failed step does not stop the other steps or checks unless you pass `--fail-fa
 | `--check NAME` | Run only this check. Repeatable. |
 | `--step NAME` | Run only the steps with this name, in every selected check that has one. Repeatable. A run with this option does not sign off. |
 | `--fail-fast` | Stop at the first failure. No other step or check starts, and running ones are stopped and count as interrupted. |
-| `--list` | List the checks in the config file with their groups and steps, and exit. This reads the file in your working tree. |
+| `--list` | List the checks in the config file with their pools and steps, and exit. This reads the file in your working tree. |
 | `--config PATH` | Read this file instead. `ci` queues the repository that contains it, and steps run in its directory. |
 | `--signoff` | Require signoff: the run fails with 1 if a check that passed cannot be signed off. |
 | `--no-signoff` | Do not set any commit status. |

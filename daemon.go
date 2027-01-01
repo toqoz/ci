@@ -21,7 +21,7 @@ import (
 // daemon prints and the fields that it needs, and not only if the format of the
 // messages changes. Otherwise, a daemon of an older version answers a new client
 // in the old way until it is replaced.
-const protocol = 2
+const protocol = 3
 
 // daemonCommand is the argument with which ci starts itself as the daemon.
 const daemonCommand = "__daemon"
