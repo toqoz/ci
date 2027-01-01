@@ -364,45 +364,55 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 	return code, nil
 }
 
-// signOff sets a commit status for each check that passed, unless the check
-// turns signoff off. It returns the exit code for the signoff alone.
+// signOff sets a commit status for each check that passed or failed, unless the
+// check turns signoff off. It returns the exit code for the signoff alone.
 func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
+	code := exitOK
+	// skip removes checks and gives the reason. An explicit request that was not
+	// met is an error. The default is not, so that partial and work-in-progress
+	// runs stay usable. A check that failed makes the run fail in any case.
 	required := r.Signoff != nil && *r.Signoff
-	problem := func(format string, args ...any) {
-		r.Problems = append(r.Problems, fmt.Sprintf(format, args...))
-	}
-	var ready []checkResult
-	var notPassed, names []string
-	for _, c := range report.checks {
-		if !c.check.signsOff() {
-			continue
+	skip := func(checks []checkResult, which func(checkResult) bool, reason error) []checkResult {
+		var names []string
+		checks = slices.DeleteFunc(checks, func(c checkResult) bool {
+			if !which(c) {
+				return false
+			}
+			names = append(names, strconv.Quote(string(c.check.Name.text)))
+			if required && c.status() == passed {
+				code = exitFailed
+			}
+			return true
+		})
+		if len(names) > 0 {
+			r.Problems = append(r.Problems, fmt.Sprintf("no signoff for %s: %v", strings.Join(names, ", "), reason))
 		}
-		name := strconv.Quote(string(c.check.Name.text))
-		if c.status() == passed {
-			ready = append(ready, c)
-			names = append(names, name)
-		} else {
-			notPassed = append(notPassed, name)
-		}
+		return checks
 	}
-	if len(notPassed) > 0 {
-		problem("no signoff for %s: not every step passed", strings.Join(notPassed, ", "))
+	all := func(checkResult) bool { return true }
+	hasPassed := func(c checkResult) bool { return c.status() == passed }
+
+	checks := slices.DeleteFunc(slices.Clone(report.checks), func(c checkResult) bool { return !c.check.signsOff() })
+	// With --fail-fast, a failure stops the other checks.
+	checks = skip(checks, func(c checkResult) bool { return !hasPassed(c) && c.status() != failed }, errors.New("the check did not finish"))
+	if len(r.OnlySteps) > 0 {
+		skip(checks, all, errors.New("--step selects only some of the steps"))
+		return code
 	}
-	if len(ready) == 0 {
-		return exitOK // The failed checks already make the run fail.
+	var changed error
+	if slices.ContainsFunc(checks, hasPassed) {
+		changed = t.checkUnchanged(tree, r.Commit)
+	}
+	if changed != nil && context.Cause(t.ctx) == nil {
+		// The checks may have passed only because of the change. A failure stays
+		// a failure.
+		checks = skip(checks, hasPassed, changed)
+	}
+	if len(checks) == 0 {
+		return code
 	}
 
-	var err error
-	if len(r.OnlySteps) > 0 {
-		err = errors.New("--step selects only some of the steps")
-	}
-	if err == nil {
-		err = t.checkUnchanged(tree, r.Commit)
-	}
-	var repo string
-	if err == nil {
-		repo, err = t.githubRepository(tree)
-	}
+	repo, err := t.githubRepository(tree)
 	if err == nil {
 		err = t.checkPushed(tree, repo, r.Commit)
 	}
@@ -413,30 +423,24 @@ func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
 	if cause := context.Cause(t.ctx); cause != nil && !r.SigningOff {
 		err = cause
 	}
-	if sig, ok := err.(stopSignal); ok {
-		problem("no signoff for %s: %v", strings.Join(names, ", "), sig)
-		return 128 + int(sig)
-	}
 	if err != nil {
-		problem("no signoff for %s: %v", strings.Join(names, ", "), err)
-		// An explicit request that was not met is an error. The default is not,
-		// so that partial and work-in-progress runs stay usable.
-		if required {
-			return exitFailed
+		skip(checks, all, err)
+		if sig, ok := err.(stopSignal); ok {
+			return 128 + int(sig)
 		}
-		return exitOK
+		return code
 	}
-	code := exitOK
-	for i, c := range ready {
-		name := "signoff/" + string(c.check.Name.text)
-		description := fmt.Sprintf("%d/%d steps passed in %s",
-			len(c.steps), len(c.steps), formatDuration(c.elapsed))
-		if err := t.postSignoff(tree, repo, r.Commit, name, description); err != nil {
-			problem("signoff failed for %s: %v", names[i], err)
+	for _, c := range checks {
+		status := commitStatus{Context: "signoff/" + string(c.check.Name.text), State: "success", Description: c.description()}
+		if !hasPassed(c) {
+			status.State = "failure"
+		}
+		if err := t.postStatus(tree, repo, r.Commit, status); err != nil {
+			r.Problems = append(r.Problems, fmt.Sprintf("signoff failed for %q: %v", c.check.Name.text, err))
 			code = exitFailed
 			continue
 		}
-		r.SignedOff = append(r.SignedOff, name)
+		r.Statuses = append(r.Statuses, status)
 		if err := s.save(r); err != nil {
 			complain("cannot store the signoff of run %d: %v", r.ID, err)
 		}
@@ -444,8 +448,38 @@ func (s *store) signOff(t tools, r *runRecord, report report, tree string) int {
 	return code
 }
 
+// maxDescription is the number of characters that GitHub allows.
+const maxDescription = 140
+
+// description sums up a check that has finished. It is public, so it does not
+// contain error messages, which can have paths of this machine.
+func (c checkResult) description() string {
+	if c.status() == passed {
+		return fmt.Sprintf("%d/%d steps passed in %s", len(c.steps), len(c.steps), formatDuration(c.elapsed))
+	}
+	var failures []string
+	for _, s := range c.steps {
+		if s.status != failed && s.status != timedOut {
+			continue
+		}
+		reason := s.detail
+		if s.notStarted {
+			reason = "could not start"
+		} else if s.status == timedOut {
+			reason = "timeout " + reason
+		}
+		name := strings.Join(strings.Fields(string(s.step.Name)), " ")
+		failures = append(failures, fmt.Sprintf("%s (%s)", name, reason))
+	}
+	text := []rune(fmt.Sprintf("%d/%d steps failed: %s", len(failures), len(c.steps), strings.Join(failures, ", ")))
+	if len(text) > maxDescription {
+		text = append(text[:maxDescription-1], '…')
+	}
+	return string(text)
+}
+
 // startSigningOff marks the point after which the run cannot be canceled. A run
-// is therefore either canceled or signed off, but never both.
+// is therefore either canceled or gets statuses, but never both.
 func (s *store) startSigningOff(ctx context.Context, r *runRecord) error {
 	return s.locked(func() error {
 		if s.canceled(r.ID) {

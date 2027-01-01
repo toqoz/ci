@@ -67,13 +67,19 @@ type runRecord struct {
 	// SigningOff is true once the daemon sets statuses. Then it is too late to
 	// cancel the run.
 	SigningOff bool `json:"signing_off,omitempty"`
-	// SignedOff has the names of the commit statuses that were set.
-	SignedOff []string `json:"signed_off,omitempty"`
+	// Statuses has the commit statuses that were set.
+	Statuses []commitStatus `json:"statuses,omitempty"`
 	// Problems has the messages about the run other than failed steps.
 	Problems []string `json:"problems,omitempty"`
 	// Groups has the process groups of steps that may still exist. The next run
 	// does not start before they are gone.
 	Groups []processGroup `json:"process_groups,omitempty"`
+}
+
+type commitStatus struct {
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description"`
 }
 
 type checkRecord struct {

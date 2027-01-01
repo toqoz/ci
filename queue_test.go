@@ -346,7 +346,7 @@ checks:
 	// Only the next run signs off.
 	assert.OK(t, f.ci("wait", next).code == 0)
 	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/Done"}))
-	assert.OK(t, f.record(id).SignedOff == nil)
+	assert.OK(t, f.record(id).Statuses == nil)
 }
 
 func TestCancelDuringSignoff(t *testing.T) {

@@ -1,0 +1,150 @@
+package main
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/toqoz/gopwt/v3/assert"
+)
+
+// descriptions returns the descriptions of the status requests in order.
+func (f *signoffFixture) descriptions() []string {
+	var descriptions []string
+	for _, arg := range f.request() {
+		if description, ok := strings.CutPrefix(arg, "description="); ok {
+			descriptions = append(descriptions, description)
+		}
+	}
+	return descriptions
+}
+
+func TestFailureStatus(t *testing.T) {
+	f := newSignoffFixture(t, `
+checks:
+  - {name: good, steps: [{name: a, run: 'true'}]}
+  - name: bad
+    steps:
+      - {name: fine, run: 'true'}
+      - {name: unit  test, run: exit 3}
+      - {name: slow, run: sleep 60, timeout: 1s}
+      - {name: killed, run: kill -KILL $$}
+  - {name: missing, steps: [{name: start, run: [./no-such-program]}]}
+  - {name: quiet, signoff: false, steps: [{name: a, run: 'false'}]}
+`)
+	got := f.run()
+	commit := f.git("rev-parse", "HEAD")
+	assert.OK(t, got.code == 1)
+	assert.OK(t, got.stderr == "")
+	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/good", "failure signoff/bad", "failure signoff/missing"}))
+	descriptions := f.descriptions()
+	assert.Require(t, len(descriptions) == 3)
+	assert.OK(t, strings.HasPrefix(descriptions[0], "1/1 steps passed in "))
+	const bad = "3/4 steps failed: unit test (exit 3), slow (timeout after 1s), killed (signal: killed)"
+	assert.OK(t, descriptions[1] == bad)
+	assert.OK(t, descriptions[2] == "1/1 steps failed: start (could not start)") // Without the path.
+	assert.OK(t, strings.Count(strings.Join(f.request(), "\n"), "repos/octo/repo/statuses/"+commit) == 3)
+	assert.OK(t, strings.Contains(got.stdout, "\nSigned off "+commit[:12]+` as "signoff/good"`+"\n"+
+		`Set "signoff/bad" to failure for `+commit[:12]+": "+bad+"\n"))
+	record := f.record("1")
+	assert.OK(t, record.Statuses[1] == commitStatus{"signoff/bad", "failure", bad})
+}
+
+func TestFailureStatusWithFailFast(t *testing.T) {
+	f := newSignoffFixture(t, `
+checks:
+  - {name: slow, steps: [{name: a, run: touch ready; sleep 60}]}
+  - name: bad
+    steps:
+      - {name: b, run: '`+waitFor+`wait_for ready; exit 1'}
+      - {name: later, run: 'true'}
+`)
+	got := f.run("--fail-fast")
+	assert.OK(t, got.code == 1)
+	// Nobody knows whether slow would have passed.
+	assert.OK(t, got.stderr == `ci: no signoff for "slow": the check did not finish`+"\n")
+	assert.OK(t, slices.Equal(f.contexts(), []string{"failure signoff/bad"}))
+	assert.OK(t, slices.Equal(f.descriptions(), []string{"1/2 steps failed: b (exit 1)"}))
+}
+
+func TestFailureStatusDespiteChanges(t *testing.T) {
+	// A change puts a success in doubt, but not a failure.
+	f := newSignoffFixture(t, signoffChecks)
+	f.setenv("STEP_LINT", "true")
+	f.setenv("STEP_A", "touch new.txt; exit 1")
+	got := f.run()
+	assert.OK(t, got.code == 1)
+	assert.OK(t, got.stderr == `ci: no signoff for "my server": the steps left uncommitted or untracked changes`+"\n")
+	assert.OK(t, slices.Equal(f.contexts(), []string{"failure signoff/web"}))
+}
+
+func TestNoFailureStatus(t *testing.T) {
+	const config = `
+checks:
+  - {name: bad, steps: [{name: b, run: exit 1}]}
+  - {name: slow, steps: [{name: a, run: 'touch ready; eval "$STEP_A"'}]}
+`
+	failed := func(f *signoffFixture, id string) bool { return f.record(id).Checks[0].Status == failed }
+
+	t.Run("partial run", func(t *testing.T) {
+		f := newSignoffFixture(t, config)
+		got := f.run("--step", "b")
+		assert.OK(t, got.code == 1)
+		assert.OK(t, got.stderr == `ci: no signoff for "bad": --step selects only some of the steps`+"\n")
+		assert.OK(t, f.request() == nil)
+	})
+	t.Run("off", func(t *testing.T) {
+		f := newSignoffFixture(t, config)
+		assert.OK(t, f.run("--no-signoff").code == 1)
+		assert.OK(t, f.request() == nil)
+	})
+	t.Run("unpushed commit", func(t *testing.T) {
+		f := newSignoffFixture(t, config)
+		f.commit()
+		got := f.run()
+		assert.OK(t, got.code == 1)
+		assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "bad": the commit is not pushed`))
+		assert.OK(t, f.request() == nil)
+	})
+	for name, stop := range map[string]func(f *signoffFixture, id string){
+		"canceled":          func(f *signoffFixture, id string) { f.ci("cancel", id) },
+		"daemon is stopped": func(f *signoffFixture, id string) { f.ci("daemon", "stop", "--force") },
+		"daemon is killed":  func(f *signoffFixture, id string) { f.killDaemon() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSignoffFixture(t, config)
+			f.setenv("STEP_A", "sleep 60")
+			id := f.enqueue()
+			f.waitReady()
+			assert.Require(t, eventually(func() bool { return failed(f, id) }))
+			stop(f, id)
+			got := f.ci("wait", id)
+			assert.OK(t, got.code == 143 || got.code == 137)
+			assert.OK(t, f.request() == nil && f.record(id).Statuses == nil)
+		})
+	}
+}
+
+func TestFailedRequestForFailure(t *testing.T) {
+	f := newSignoffFixture(t, signoffChecks)
+	f.setenv("STEP_LINT", "true")
+	f.setenv("STEP_A", "false")
+	f.setenv("GH_FAIL", "context=signoff/web")
+	got := f.run()
+	assert.OK(t, got.code == 1)
+	assert.OK(t, got.stderr == `ci: signoff failed for "web": gh: Not Found (HTTP 404)`+"\n")
+	assert.OK(t, slices.Equal(f.contexts(), []string{"signoff/my server"}))
+}
+
+func TestLongDescription(t *testing.T) {
+	t.Parallel()
+	var c checkResult
+	for i := range 20 {
+		c.steps = append(c.steps, result{step: step{Name: text(fmt.Sprintf("テスト %d", i))}, status: failed, detail: "exit 1"})
+	}
+	got := c.description()
+	assert.OK(t, utf8.RuneCountInString(got) == maxDescription && utf8.ValidString(got))
+	assert.OK(t, strings.HasPrefix(got, "20/20 steps failed: テスト 0 (exit 1), ") && strings.HasSuffix(got, "…"))
+}

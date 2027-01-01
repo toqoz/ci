@@ -837,12 +837,17 @@ func (f *fixture) fakeGH(origin string) string {
 	return log
 }
 
-// contexts returns the contexts of the status requests in order.
+// contexts returns the contexts of the status requests in order. Those with a
+// state other than success start with the state.
 func (f *signoffFixture) contexts() []string {
 	var contexts []string
+	state := ""
 	for _, arg := range f.request() {
+		if value, ok := strings.CutPrefix(arg, "state="); ok {
+			state = strings.TrimPrefix(value+" ", "success ")
+		}
 		if context, ok := strings.CutPrefix(arg, "context="); ok {
-			contexts = append(contexts, context)
+			contexts = append(contexts, state+context)
 		}
 	}
 	return contexts
@@ -899,7 +904,6 @@ checks:
 `
 
 func TestSignoffPerCheck(t *testing.T) {
-	const notPassed = `ci: no signoff for "web": not every step passed` + "\n"
 	for name, c := range map[string]struct {
 		env      string // Name of a step script that fails.
 		args     []string
@@ -909,8 +913,8 @@ func TestSignoffPerCheck(t *testing.T) {
 	}{
 		"all pass":            {contexts: []string{"signoff/web", "signoff/my server"}},
 		"required":            {args: []string{"--signoff"}, contexts: []string{"signoff/web", "signoff/my server"}},
-		"one fails":           {env: "STEP_A", code: 1, contexts: []string{"signoff/my server"}, stderr: notPassed},
-		"required, one fails": {env: "STEP_A", args: []string{"--signoff"}, code: 1, contexts: []string{"signoff/my server"}, stderr: notPassed},
+		"one fails":           {env: "STEP_A", code: 1, contexts: []string{"failure signoff/web", "signoff/my server"}},
+		"required, one fails": {env: "STEP_A", args: []string{"--signoff"}, code: 1, contexts: []string{"failure signoff/web", "signoff/my server"}},
 		"other check fails":   {env: "STEP_LINT", code: 1, contexts: []string{"signoff/web", "signoff/my server"}},
 		"selected check":      {args: []string{"--check", "WEB", "--signoff"}, contexts: []string{"signoff/web"}},
 		"selected checks":     {args: []string{"--check", "lint", "--check", "my server"}, contexts: []string{"signoff/my server"}},
@@ -1031,7 +1035,6 @@ func TestSignoffRefused(t *testing.T) {
 		args  []string
 		want  string
 	}{
-		"failed step":  {setup: stepA("false"), want: "not every step passed"},
 		"partial run":  {args: []string{"--step", "A"}, want: "--step selects only some of the steps"},
 		"new file":     {setup: stepA("touch new.txt"), want: dirty},
 		"changed file": {setup: stepA("echo '#' >> ci.yaml"), want: dirty},
@@ -1068,9 +1071,9 @@ func TestSignoffRefused(t *testing.T) {
 			assert.OK(t, strings.Contains(got.stderr, `ci: no signoff for "Main": `+c.want))
 			assert.OK(t, f.request() == nil)
 
-			// Without --signoff, only a failed step is an error.
+			// Without --signoff, this is not an error.
 			got = f.run(c.args...)
-			assert.OK(t, (got.code == 1) == (name == "failed step"))
+			assert.OK(t, got.code == 0)
 			assert.OK(t, strings.Contains(got.stderr, c.want))
 			assert.OK(t, f.request() == nil)
 		})

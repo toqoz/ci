@@ -3,7 +3,7 @@
 `ci` runs the checks in `ci.yaml` on your machine and reports which ones passed and how long each took.
 It puts the current commit in a queue and returns at once. The machine has one queue for all repositories and working trees, and runs one commit at a time.
 A check is a list of steps that run one after another. The checks of a run execute in parallel, and you can limit how many of them run at the same time.
-For each check that passes, `ci` sets a commit status so that a pull request shows the result.
+For each check, `ci` sets a commit status so that a pull request shows whether it passed.
 
 It is a single executable that works with any language or framework, because each step is a command.
 
@@ -161,7 +161,7 @@ A failed step does not stop the other steps or checks unless you pass `--fail-fa
 | `--list` | List the checks in the config file with their groups and steps, and exit. This reads the file in your working tree. |
 | `--config PATH` | Read this file instead. `ci` queues the repository that contains it, and steps run in its directory. |
 | `--signoff` | Require signoff: the run fails with 1 if a check that passed cannot be signed off. |
-| `--no-signoff` | Do not sign off any check. |
+| `--no-signoff` | Do not set any commit status. |
 
 `--check` and `--step` match the whole name and ignore case.
 If you repeat an option, `ci` runs everything that matches any of its names.
@@ -192,7 +192,7 @@ These are the exit codes of a run. `ci wait` exits with them:
 `ci` itself exits with 0 when the run is in the queue. Every command exits with 2 if the config, the command line, or the ID is invalid.
 
 Ctrl-C stops `ci wait` and `ci logs`, but not the run. To stop the run, use `ci cancel`.
-It sends `SIGTERM` to the running steps, kills those that do not exit within 5 seconds, and skips the rest. A canceled run does not sign off.
+It sends `SIGTERM` to the running steps, kills those that do not exit within 5 seconds, and skips the rest. A canceled run sets no commit status.
 Once `ci` has started to set commit statuses, it is too late: `ci cancel` exits with 1, and the run ends normally.
 
 ### How the queue works
@@ -281,22 +281,31 @@ git push
 ci
 ```
 
-After all checks of a run have finished, the daemon calls `gh api` once for each check that passed and sets a `success` status on the commit.
+After all checks of a run have finished, the daemon calls `gh api` once for each check and sets a commit status on the commit.
 The status is named `signoff/<check name>`, for example `signoff/ios`. A check with `signoff: false` gets no status.
-A check that fails does not keep the others from being signed off.
 `gh` handles authentication and chooses the repository from the remotes. If you have several, choose one with `gh repo set-default`. `ci` ignores `GH_REPO`.
 
-You can sign off some of the checks with `--check`, for example `ci --check ios`.
+You can limit this to some of the checks with `--check`, for example `ci --check ios`.
 
-A check is not signed off if one of its steps failed. No check is signed off if any of these is true:
+| Result of the check | Status | Description, for example |
+| --- | --- | --- |
+| Every step passed. | `success` | `2/2 steps passed in 41.37s` |
+| A step failed, exceeded its `timeout`, or could not start. | `failure` | `1/2 steps failed: test (exit 1)` |
+| The check did not finish, because `--fail-fast` stopped it. | none | |
+
+The description names the failed steps and is at most 140 characters long. It contains no output and no error messages, because anyone who can see the repository can read it.
+
+**An interrupted run sets no status at all**, even for checks that had already passed or failed. A run is interrupted by `ci cancel`, `ci daemon stop --force`, or `ci daemon restart --force`, or because the daemon received a signal or was killed, or the machine stopped. Such a run does not tell whether the commit is good. A run that could not start, for example because a submodule is missing, sets no status either.
+A status that an earlier run has set stays in these cases. Otherwise, the last run that sets it wins: a `failure` replaces a `success`, and the other way round.
+
+There is also no status if any of these is true:
 
 - You used `--step`.
-- The run was canceled or interrupted before `ci` started to set statuses.
-- After all checks have finished, the working tree of the run has uncommitted or untracked changes, or its `HEAD` is another commit. Ignored files do not count.
 - The GitHub repository does not have the commit. `ci` asks GitHub, in the same repository that receives the status.
 - `ci` cannot ask GitHub, for example because `gh` is not installed, the network is down, or you do not have access. `ci` waits at most one minute for each request.
+- A check passed, but after all checks have finished, the working tree of the run has uncommitted or untracked changes, or its `HEAD` is another commit. Ignored files do not count. A check that failed still gets its `failure`.
 
-`ci wait` prints the reason. Without `--signoff`, none of these makes the run fail unless a step failed or the run was interrupted.
+`ci wait` prints each status, or the reason why there is none. Without `--signoff`, a missing status does not make the run fail.
 With `--signoff`, the run fails with 1 if a check that passed could not be signed off. `--signoff` does not override `signoff: false` in the config.
 In both cases, the run fails with 1 if a request that sets a status fails.
 

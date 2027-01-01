@@ -32,8 +32,8 @@ Options:
   --fail-fast     stop at the first failure
   --list          list the checks in ci.yaml and exit
   --config PATH   read this file instead of ci.yaml
-  --signoff       fail if a check with signoff enabled cannot be signed off
-  --no-signoff    do not sign off any check
+  --signoff       fail if a check that passed cannot be signed off
+  --no-signoff    do not set any commit status
   --help          show this help
 `
 

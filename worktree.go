@@ -282,14 +282,14 @@ func (t tools) checkPushed(tree, repo, sha string) error {
 	return fmt.Errorf("cannot check whether the commit is pushed: %w", err)
 }
 
-// postSignoff does not stop when the run is canceled, because nobody would know
+// postStatus does not stop when the run is canceled, because nobody would know
 // whether GitHub has set the status.
-func (t tools) postSignoff(tree, repo, sha, name, description string) error {
+func (t tools) postStatus(tree, repo, sha string, status commitStatus) error {
 	t.ctx = context.Background()
 	_, err := t.gh(tree, "--silent", "--method", "POST",
 		"repos/"+repo+"/statuses/"+sha,
-		"-f", "state=success",
-		"-f", "context="+name,
-		"-f", "description="+description)
+		"-f", "state="+status.State,
+		"-f", "context="+status.Context,
+		"-f", "description="+status.Description)
 	return err
 }

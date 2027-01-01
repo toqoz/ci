@@ -31,6 +31,8 @@ type result struct {
 	status  status
 	elapsed time.Duration
 	detail  string
+	// notStarted is true if the step failed because it could not start.
+	notStarted bool
 }
 
 func (r result) outcome() string {
@@ -231,7 +233,9 @@ func (p *process) wait(signals <-chan os.Signal, abort <-chan struct{}, onTimeou
 		return result{step: p.step, status: st, elapsed: time.Since(p.started), detail: detail}
 	}
 	if p.err != nil {
-		return finish(failed, p.err.Error()), 0
+		res := finish(failed, p.err.Error())
+		res.notStarted = true
+		return res, 0
 	}
 
 	var expired <-chan time.Time

@@ -99,8 +99,12 @@ func (s *store) wait(ctx context.Context, r *runRecord, out reply) (int, error) 
 		return exitFailed, err
 	}
 	r.print(out)
-	for _, context := range r.SignedOff {
-		fmt.Fprintf(out, "Signed off %.12s as %q\n", r.Commit, context)
+	for _, status := range r.Statuses {
+		if status.State == "success" {
+			fmt.Fprintf(out, "Signed off %.12s as %q\n", r.Commit, status.Context)
+		} else {
+			fmt.Fprintf(out, "Set %q to %s for %.12s: %s\n", status.Context, status.State, r.Commit, status.Description)
+		}
 	}
 	for _, problem := range r.Problems {
 		out.complain("%s", problem)

@@ -94,11 +94,11 @@ func TestCanceledRunIsNeverSignedOff(t *testing.T) {
 	must(t, os.WriteFile(marker, nil, 0o644))
 	got := f.ci("wait", id)
 	r := f.record(id)
-	assert.OK(t, got.code != 143 || r.SignedOff == nil)
+	assert.OK(t, got.code != 143 || r.Statuses == nil)
 	// It is too late to take the first status back, so ci refuses.
 	assert.OK(t, canceled == outcome{code: 1, stderr: "ci: run 1 has finished its checks and is being signed off\n"})
 	assert.OK(t, got.code == 0)
-	assert.OK(t, slices.Equal(r.SignedOff, []string{"signoff/web", "signoff/my server"}))
+	assert.OK(t, len(r.Statuses) == 2)
 }
 
 func TestConfigSymlinkToOtherRepository(t *testing.T) {
