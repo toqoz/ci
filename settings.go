@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -198,14 +197,16 @@ func tryLaunch(args []string) error {
 // launcherName is the file of ci in the state directory that starts programs.
 const launcherName = "ci-launch"
 
+const launcherMode = 0o700
+
 // installLauncher copies the program file of the daemon to a path that stays
 // while the daemon runs, even if someone deletes or replaces ci. A link is not
 // enough: if another process adds or removes a link to a file, macOS sometimes
 // kills a program that is just starting from it.
 func installLauncher(exe, dir string) (string, error) {
 	path := filepath.Join(dir, launcherName)
-	if same, err := sameContent(exe, path); err != nil || same {
-		return path, err // The system has already checked this file.
+	if isLauncher(path, exe) {
+		return path, nil // The system has already checked this file.
 	}
 	temporary := path + ".new"
 	if err := os.RemoveAll(temporary); err != nil {
@@ -217,17 +218,19 @@ func installLauncher(exe, dir string) (string, error) {
 	return path, os.Rename(temporary, path)
 }
 
-// sameContent reports whether installed is an independent copy of exe.
-func sameContent(exe, installed string) (bool, error) {
-	a, err := os.ReadFile(exe)
+// isLauncher reports whether path is an independent copy of exe that can run. If
+// it cannot tell, a new copy is the answer as well.
+func isLauncher(path, exe string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != launcherMode || sameFile(exe, path) {
+		return false
+	}
+	want, err := os.ReadFile(exe)
 	if err != nil {
-		return false, err
+		return false
 	}
-	b, err := os.ReadFile(installed)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	return err == nil && bytes.Equal(a, b) && !sameFile(exe, installed), err
+	got, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(got, want)
 }
 
 func copyProgram(from, to string) error {
@@ -236,10 +239,13 @@ func copyProgram(from, to string) error {
 		return err
 	}
 	defer source.Close()
-	target, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	target, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, launcherMode)
 	if err != nil {
 		return err
 	}
 	_, err = io.Copy(target, source)
+	if err == nil {
+		err = target.Chmod(launcherMode) // The umask can have removed a part of it.
+	}
 	return errors.Join(err, target.Close())
 }

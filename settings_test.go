@@ -151,3 +151,21 @@ func TestLauncherIsIndependentFile(t *testing.T) {
 	must(t, err)
 	assert.OK(t, !os.SameFile(stat(exe), stat(path)))
 }
+
+func TestLauncherIsReplacedIfItCannotRun(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []os.FileMode{0o600, 0o300, 0o000} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			f := newFixture(t, oneStep("Step", "run: 'true'"))
+			assert.Require(t, f.run("--no-signoff").code == 0)
+			assert.Require(t, f.ci("daemon", "stop").code == 0)
+			path := filepath.Join(f.store.dir, launcherName)
+			must(t, os.Chmod(path, mode))
+			got := f.run("--no-signoff")
+			assert.OK(t, got.code == 0 && got.stderr == "")
+			info, err := os.Stat(path)
+			must(t, err)
+			assert.OK(t, info.Mode().Perm() == 0o700)
+		})
+	}
+}
