@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -160,28 +159,41 @@ func TestDaemonStaysIfReplacementCannotStart(t *testing.T) {
 	assert.OK(t, f.daemonPID() == pid)
 }
 
+// ask sends a request to the running daemon and returns the first part of the
+// answer.
+func (f *fixture) ask(req request) response {
+	f.t.Helper()
+	conn, err := f.store.dial()
+	must(f.t, err)
+	defer conn.Close()
+	var got response
+	must(f.t, json.NewEncoder(conn).Encode(req))
+	must(f.t, json.NewDecoder(conn).Decode(&got))
+	return got
+}
+
+func TestDaemonRejectsOlderClient(t *testing.T) {
+	f, _ := newBlockedFixture(t)
+	first := f.enqueue("--no-signoff")
+	f.waitReady()
+	exe, version := programVersion()
+	// With protocol 1, a client could leave out the ID.
+	for _, retried := range []bool{false, true} {
+		got := f.ask(request{Protocol: 1, Version: version + " old", Exe: exe, Retried: retried, Command: "wait"})
+		assert.OK(t, got.Retry && got.Exit == nil && got.Stdout == nil && got.Stderr == nil)
+	}
+	assert.OK(t, f.record(first).State == running)
+}
+
 func TestDaemonRejectsUnknownProtocol(t *testing.T) {
 	f, marker := newBlockedFixture(t)
 	first := f.enqueue("--no-signoff")
 	f.waitReady()
-	ask := func(req request) response {
-		var conn net.Conn
-		var got response
-		assert.Require(t, eventually(func() (ok bool) {
-			var err error
-			conn, err = f.store.dial()
-			return err == nil
-		}))
-		defer conn.Close()
-		must(t, json.NewEncoder(conn).Encode(req))
-		must(t, json.NewDecoder(conn).Decode(&got))
-		return got
-	}
 	exe, version := programVersion()
 	req := request{Protocol: protocol + 1, Version: version + " new", Exe: exe, Command: "list"}
-	assert.OK(t, ask(req).Retry)
+	assert.OK(t, f.ask(req).Retry)
 	req.Retried = true
-	assert.OK(t, ask(req).Retry)
+	assert.OK(t, f.ask(req).Retry)
 	assert.OK(t, f.record(first).State == running)
 
 	// The replacement starts after the run.

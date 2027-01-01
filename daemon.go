@@ -16,9 +16,12 @@ import (
 	"time"
 )
 
-// protocol is the version of the requests and responses. Increase it if an older
-// daemon would misunderstand a client.
-const protocol = 1
+// protocol is the version of what clients and the daemon expect of each other.
+// Increase it with every change of that behavior, including the text that the
+// daemon prints and the fields that it needs, and not only if the format of the
+// messages changes. Otherwise, a daemon of an older version answers a new client
+// in the old way until it is replaced.
+const protocol = 2
 
 // daemonCommand is the argument with which ci starts itself as the daemon.
 const daemonCommand = "__daemon"
