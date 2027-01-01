@@ -71,6 +71,10 @@ type daemon struct {
 // errStopped is the answer to clients that wait when ci daemon stop takes effect.
 var errStopped = errors.New("the daemon was stopped before the run finished; any ci command starts it again")
 
+// errReplaced is the answer to a client of another version that cannot replace the
+// daemon.
+var errReplaced = errors.New("the program file of this command has been replaced or deleted since it started, and the daemon of the other version cannot answer it; run the command again with the new ci")
+
 // exitTimeout is the time in which a daemon has to exit after the run that it
 // has to stop.
 const exitTimeout = time.Minute
@@ -382,7 +386,14 @@ func (d *daemon) serve(conn net.Conn) {
 	}
 	d.countWaiting(1)
 	defer d.countWaiting(-1)
-	if d.considerReplacement(req) {
+	retry, err := d.considerReplacement(req)
+	if err != nil {
+		code := exitFailed
+		out.complain("%v", err)
+		out.encoder.Encode(response{Exit: &code})
+		return
+	}
+	if retry {
 		out.encoder.Encode(response{Retry: true})
 		return
 	}
@@ -441,20 +452,28 @@ func (d *daemon) stop(restart, force bool) error {
 //
 // A client asks for a replacement only once. Otherwise, two clients that wait
 // with different versions would replace the daemon of each other forever.
-func (d *daemon) considerReplacement(req request) (retry bool) {
+//
+// If someone has replaced or deleted the program file since the client started,
+// it would not start the version of the client. The client would then ask in vain
+// forever if this daemon does not understand it, so this is an error.
+func (d *daemon) considerReplacement(req request) (retry bool, err error) {
 	understood := req.Protocol == protocol
-	if req.Version == d.version || req.Exe == "" || req.Retried && understood {
-		return !understood
+	gone := req.Exe == "" || fileVersion(req.Exe) != req.Version
+	if !understood && (gone || req.Version == d.version) {
+		return false, errReplaced
+	}
+	if understood && (gone || req.Version == d.version || req.Retried) {
+		return false, nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.successor, d.successorVersion = req.Exe, req.Version
 	if d.busy {
-		return !understood
+		return !understood, nil
 	}
 	d.busy = true // The main loop exits, so it is too late for anything else.
 	d.wakeUp()
-	return true
+	return true, nil
 }
 
 func (d *daemon) answer(ctx context.Context, req request, out reply) (int, error) {

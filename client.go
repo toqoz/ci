@@ -70,11 +70,20 @@ func programVersion() (exe, version string) {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
-	info, err := os.Stat(exe)
-	if err != nil {
+	if version = fileVersion(exe); version == "" {
 		return "", "" // Someone has deleted it since it started.
 	}
-	return exe, fmt.Sprintf("%s %d %d", exe, info.Size(), info.ModTime().UnixNano())
+	return exe, version
+}
+
+// fileVersion returns the version of the program file at a path, or an empty
+// string if there is none.
+func fileVersion(exe string) string {
+	info, err := os.Stat(exe)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s %d %d", exe, info.Size(), info.ModTime().UnixNano())
 }
 
 // ask sends a request to the daemon, prints the answer, and returns the exit

@@ -247,7 +247,7 @@ The daemon keeps nothing only in memory, so it can also stop at any other time:
 
 - **It is killed, or the machine restarts.** The current run counts as interrupted, unless `ci` was already setting its [commit statuses](#sign-off-a-commit). The next `ci` command starts another daemon, which first stops what is left of that run, including steps and requests to GitHub, and then continues with the queue. A `ci wait` or `ci logs ID -f` that is still running does this at once and goes on. If there is none, nothing happens until you run `ci` again, because nothing else watches the daemon.
 - **It receives `SIGTERM`.** It stops the current run and exits. If there are runs in the queue, another daemon starts and continues with them.
-- **You run another version of `ci`.** That version replaces the daemon. If a run is active, the old daemon finishes it first and answers meanwhile. If the two versions cannot talk to each other, the command waits until then. `ci` compares the path, the size, and the modification time of the program file, so a new build also counts as another version.
+- **You run another version of `ci`.** That version replaces the daemon. If a run is active, the old daemon finishes it first and answers meanwhile. If the two versions cannot talk to each other, the command waits until then. If you replace the program file while an older `ci wait` or `ci logs ID -f` is running, and the versions cannot talk to each other, that command exits with 1 and asks you to run it again. The run itself continues. `ci` compares the path, the size, and the modification time of the program file, so a new build also counts as another version.
 
 The daemon also exits if you delete the state directory.
 

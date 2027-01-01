@@ -159,48 +159,95 @@ func TestDaemonStaysIfReplacementCannotStart(t *testing.T) {
 	assert.OK(t, f.daemonPID() == pid)
 }
 
-// ask sends a request to the running daemon and returns the first part of the
-// answer.
-func (f *fixture) ask(req request) response {
+// answer sends a request to the running daemon and returns the whole answer.
+func (f *fixture) answer(req request) []response {
 	f.t.Helper()
 	conn, err := f.store.dial()
 	must(f.t, err)
 	defer conn.Close()
-	var got response
 	must(f.t, json.NewEncoder(conn).Encode(req))
-	must(f.t, json.NewDecoder(conn).Decode(&got))
-	return got
-}
-
-func TestDaemonRejectsOlderClient(t *testing.T) {
-	f, _ := newBlockedFixture(t)
-	first := f.enqueue("--no-signoff")
-	f.waitReady()
-	exe, version := programVersion()
-	// With protocol 1, a client could leave out the ID.
-	for _, retried := range []bool{false, true} {
-		got := f.ask(request{Protocol: 1, Version: version + " old", Exe: exe, Retried: retried, Command: "wait"})
-		assert.OK(t, got.Retry && got.Exit == nil && got.Stdout == nil && got.Stderr == nil)
+	var parts []response
+	for decoder := json.NewDecoder(conn); ; {
+		var part response
+		must(f.t, decoder.Decode(&part))
+		parts = append(parts, part)
+		if part.Exit != nil || part.Retry {
+			return parts
+		}
 	}
-	assert.OK(t, f.record(first).State == running)
 }
 
-func TestDaemonRejectsUnknownProtocol(t *testing.T) {
-	f, marker := newBlockedFixture(t)
-	first := f.enqueue("--no-signoff")
-	f.waitReady()
-	exe, version := programVersion()
-	req := request{Protocol: protocol + 1, Version: version + " new", Exe: exe, Command: "list"}
-	assert.OK(t, f.ask(req).Retry)
-	req.Retried = true
-	assert.OK(t, f.ask(req).Retry)
-	assert.OK(t, f.record(first).State == running)
+// ask returns the first part of the answer.
+func (f *fixture) ask(req request) response {
+	f.t.Helper()
+	return f.answer(req)[0]
+}
 
-	// The replacement starts after the run.
-	old := f.daemonPID()
-	must(t, os.WriteFile(marker, nil, 0o644))
-	assert.OK(t, eventually(func() bool { return f.record(first).State == finished }))
-	assert.OK(t, gone(old))
+// replaceableRequest returns a request from a program at another path that can
+// replace the daemon.
+func (f *fixture) replaceableRequest(protocol int, command string) request {
+	f.t.Helper()
+	exe := f.otherVersion().exe
+	return request{Protocol: protocol, Exe: exe, Version: fileVersion(exe), Command: command}
+}
+
+func TestDaemonRejectsOtherProtocol(t *testing.T) {
+	for name, number := range map[string]int{"older": 1, "newer": protocol + 1} {
+		t.Run(name, func(t *testing.T) {
+			f, marker := newBlockedFixture(t)
+			first := f.enqueue("--no-signoff")
+			f.waitReady()
+			// With protocol 1, a client could leave out the ID.
+			req := f.replaceableRequest(number, "wait")
+			for _, retried := range []bool{false, true} {
+				req.Retried = retried
+				got := f.ask(req)
+				assert.OK(t, got.Retry && got.Exit == nil && got.Stdout == nil && got.Stderr == nil)
+			}
+			assert.OK(t, f.record(first).State == running)
+
+			// The replacement starts after the run.
+			old := f.daemonPID()
+			must(t, os.WriteFile(marker, nil, 0o644))
+			assert.OK(t, eventually(func() bool { return f.record(first).State == finished }))
+			assert.OK(t, gone(old))
+		})
+	}
+}
+
+func TestDaemonRejectsClientWithoutItsProgram(t *testing.T) {
+	f := newFixture(t, oneStep("Step", "run: 'true'"))
+	assert.Require(t, f.run("--no-signoff").code == 0)
+	pid := f.daemonPID()
+	own, _, _ := strings.Cut(f.daemonExe(), " ")
+	replaced := f.replaceableRequest(1, "wait")
+	replaced.Version += " before"
+	deleted := f.replaceableRequest(1, "wait")
+	must(t, os.Remove(deleted.Exe))
+	for name, req := range map[string]request{
+		"replaced by this version":    {Exe: own, Version: fileVersion(own) + " before"},
+		"replaced before it asked":    {Exe: own, Version: fileVersion(own)},
+		"replaced by another version": replaced,
+		"deleted":                     deleted,
+		"deleted before it asked":     {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req.Protocol, req.Command, req.ID = 1, "wait", 1
+			for _, retried := range []bool{false, true} {
+				req.Retried = retried
+				answer := f.answer(req)
+				last := answer[len(answer)-1]
+				assert.OK(t, last.Exit != nil && *last.Exit == exitFailed && !last.Retry)
+				assert.OK(t, string(answer[0].Stderr) == "ci: "+errReplaced.Error()+"\n")
+			}
+			// A client that the daemon understands gets its answer.
+			req.Protocol, req.Retried = protocol, false
+			answer := f.answer(req)
+			last := answer[len(answer)-1]
+			assert.OK(t, last.Exit != nil && *last.Exit == exitOK)
+			assert.OK(t, f.daemonPID() == pid)
+		})
+	}
 }
 
 func TestExitingDaemonQueuesNothing(t *testing.T) {
