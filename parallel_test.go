@@ -270,7 +270,7 @@ func TestEachCheckHasItsOwnLog(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join(f.store.runDir(1), name+".log"))
 		must(t, err)
 		assert.OK(t, matches(`\A`+want+`\z`, string(data)))
-		assert.OK(t, f.ci("logs", "--check", strings.ToLower(name)).stdout == string(data))
+		assert.OK(t, f.ci("logs", "1", "--check", strings.ToLower(name)).stdout == string(data))
 	}
 	assert.OK(t, matches(`\A=== A\n`+a+`=== B\n`+b+`Summary\n`, got.stdout))
 	assert.OK(t, matches(`^Summary\n  passed +A .*\n  passed +A .*\n  failed +B .*\n  failed +B .*  exit 3\n  passed +Next .*\n`+

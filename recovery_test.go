@@ -186,21 +186,6 @@ func (f *fixture) addLocked(r *runRecord) error {
 	return f.store.save(r)
 }
 
-func TestLastRunOfOtherWorktree(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t, oneStep("Step", `run: exit "$CODE"`))
-	f.setenv("CODE", "0")
-	f.enqueue()
-	f.git("worktree", "add", "-q", "../linked")
-	f.setenv("CODE", "3")
-	got := f.ciIn("../linked", "--no-signoff")
-	assert.OK(t, got == outcome{stdout: "2\n"})
-	for _, dir := range []string{".", "../linked", ".git"} {
-		assert.OK(t, f.ciIn(dir, "wait").code == 1)
-		assert.OK(t, strings.Contains(f.ciIn(dir, "logs").stdout, "(exit 3)"))
-	}
-}
-
 func TestDoesNotTouchForeignWorktree(t *testing.T) {
 	t.Parallel()
 	for name, place := range map[string]func(f *fixture){
@@ -835,7 +820,7 @@ func TestKeepsRunsWithReaders(t *testing.T) {
 		return r
 	}
 	first := add()
-	_, err := s.find(request{ID: first.ID})
+	_, err := s.find(first.ID)
 	must(t, err)
 	for range keepRuns + 5 {
 		add()

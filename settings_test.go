@@ -39,7 +39,7 @@ checks:
 	} {
 		got := f.inShell("umask "+c.umask+"; ulimit -S -n "+c.nofile+"; ulimit -S -c 0", "--no-signoff")
 		assert.Require(t, got.code == 0)
-		id := strings.TrimSpace(got.stdout)
+		id := f.queuedID(got)
 		got = f.ci("wait", id)
 		assert.OK(t, got.code == 0 && got.stderr == "")
 		out := f.ci("logs", id).stdout

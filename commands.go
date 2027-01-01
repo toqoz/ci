@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -31,37 +30,20 @@ func (s *stdout) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// find returns the run for a request: the one with the ID, or the one that was
-// queued last in any working tree of the repository. The run is not deleted
-// until the caller calls release.
-func (s *store) find(req request) (r *runRecord, err error) {
+// find returns the run with the ID. The run is not deleted until the caller calls
+// release.
+func (s *store) find(id int) (r *runRecord, err error) {
 	err = s.locked(func() error {
-		if r, err = s.lookUp(req); err != nil {
+		if r, err = s.load(id); err != nil {
 			return err
 		}
 		if s.readers == nil {
 			s.readers = map[int]int{}
 		}
-		s.readers[r.ID]++
+		s.readers[id]++
 		return nil
 	})
 	return r, err
-}
-
-func (s *store) lookUp(req request) (*runRecord, error) {
-	if req.ID != 0 {
-		return s.load(req.ID)
-	}
-	runs, err := s.all()
-	if err != nil {
-		return nil, err
-	}
-	for _, r := range slices.Backward(runs) {
-		if r.GitDir == req.GitDir {
-			return r, nil
-		}
-	}
-	return nil, fmt.Errorf("no run was queued in the repository %s", req.GitDir)
 }
 
 // follow calls f with the current state of a run until f returns true or an

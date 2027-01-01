@@ -151,10 +151,20 @@ func (f *fixture) touch(name string) {
 func (f *fixture) enqueue(args ...string) string {
 	f.t.Helper()
 	got := f.ci(args...)
-	if got.code != 0 || !matches(`\A\d+\n\z`, got.stdout) {
+	if got.code != 0 {
 		f.t.Fatalf("ci %v: %+v", args, got)
 	}
-	return strings.TrimSpace(got.stdout)
+	return f.queuedID(got)
+}
+
+// queuedID returns the ID from the output of a command that queued a run.
+func (f *fixture) queuedID(got outcome) string {
+	f.t.Helper()
+	match := regexp.MustCompile(`\Arun (\d+) queued\n\z`).FindStringSubmatch(got.stdout)
+	if match == nil {
+		f.t.Fatalf("unexpected output: %+v", got)
+	}
+	return match[1]
 }
 
 // run commits all changes, queues a run, and waits for it. The result is that
@@ -169,7 +179,7 @@ func (f *fixture) run(args ...string) outcome {
 	if queued.code != 0 {
 		return queued
 	}
-	id := strings.TrimSpace(queued.stdout)
+	id := f.queuedID(queued)
 	got := f.ci("wait", id)
 	got.stdout = f.ci("logs", id).stdout + got.stdout
 	got.stderr = queued.stderr + got.stderr
@@ -1119,7 +1129,7 @@ func TestFindsConfig(t *testing.T) {
 	} {
 		got = f.ciIn(args[0], args[1:]...)
 		assert.Require(t, got.code == 0)
-		id := strings.TrimSpace(got.stdout)
+		id := f.queuedID(got)
 		assert.OK(t, f.ci("wait", id).code == 0)
 		sub, err := filepath.EvalSymlinks(filepath.Join(f.tree(), "sub"))
 		must(t, err)

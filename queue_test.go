@@ -254,7 +254,7 @@ func TestReusesWorktree(t *testing.T) {
 	f.git("worktree", "add", "-q", "../linked")
 	got = f.ciIn("../linked", "--no-signoff")
 	assert.OK(t, got.code == 0)
-	assert.OK(t, f.ciIn("../linked", "wait").code == 0)
+	assert.OK(t, f.ci("wait", f.queuedID(got)).code == 0)
 	assert.OK(t, strings.Count(f.git("worktree", "list"), "\n") == 2)
 }
 
@@ -400,32 +400,43 @@ func TestReplacesKilledDaemon(t *testing.T) {
 func TestWait(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, oneStep("A", `run: exit "$CODE"`))
-	got := f.ci("wait")
-	assert.OK(t, got.code == 2)
-	assert.OK(t, strings.HasPrefix(got.stderr, "ci: no run was queued in "))
-
-	other := f.neighbor(oneStep("B", "run: 'true'"))
 	f.setenv("CODE", "0")
 	f.enqueue()
 	f.setenv("CODE", "3")
 	f.enqueue()
-	other.enqueue()
-	// Without an ID, this is the last run of the repository.
-	got = f.ci("wait")
+	got := f.ci("wait", "2")
 	assert.OK(t, got.code == 1)
 	assert.OK(t, strings.Contains(got.stdout, "  exit 3\nFailed: Main / A\n0/1 checks passed in "))
-	assert.OK(t, other.ci("wait").code == 0)
 	assert.OK(t, f.ci("wait", "1").code == 0)
-	assert.OK(t, f.ciIn("..", "wait", "2").code == 1)
+	assert.OK(t, f.ciIn("..", "wait", "2").code == 1) // The directory does not matter.
 
 	for _, args := range [][]string{
 		{"wait", "x"}, {"wait", "0"}, {"wait", "1", "2"}, {"wait", "-f"}, {"wait", "9"}, {"wait", "--check", "A"},
-		{"list", "1"}, {"cancel"}, {"cancel", "9"}, {"logs", "9"}, {"logs", "1", "--check", "x"},
+		{"list", "1"}, {"cancel", "9"}, {"logs", "9"}, {"logs", "1", "--check", "x"},
 	} {
 		got := f.ci(args...)
 		assert.OK(t, got.code == 2)
 		assert.OK(t, got.stdout == "" && strings.HasPrefix(got.stderr, "ci: "))
 	}
+}
+
+func TestCommandsNeedID(t *testing.T) {
+	t.Parallel()
+	// There is a run that ci could guess. It could be that of someone else.
+	f := newFixture(t, oneStep("A", "run: 'true'"))
+	f.ci("wait", f.enqueue())
+	for name, usage := range map[string]string{
+		"wait":   "ci wait ID",
+		"logs":   "ci logs ID [--check NAME] [-f]",
+		"cancel": "ci cancel ID",
+	} {
+		want := outcome{code: 2, stderr: "ci: " + name + " needs the ID of a run (see ci --help)\nUsage: " + usage + "\n"}
+		assert.OK(t, f.ci(name) == want)
+		assert.OK(t, f.ciIn("..", name) == want)
+	}
+	assert.OK(t, strings.HasSuffix(f.ci("logs", "-f", "--check", "Main").stderr, "Usage: ci logs ID [--check NAME] [-f]\n"))
+	// An empty ID comes from a script in which ci failed.
+	assert.OK(t, f.ci("wait", "").code == 2)
 }
 
 func TestReportsRunThatCannotStart(t *testing.T) {
@@ -510,8 +521,7 @@ func TestRecord(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, parallelConfig(2, "A/b", "exit 3", "a:B", "true", `"..é"`, "true"))
 	f.setenv("SECRET", "hidden")
-	f.enqueue()
-	f.ci("wait")
+	f.ci("wait", f.enqueue())
 	data, err := os.ReadFile(filepath.Join(f.store.runDir(1), "run.json"))
 	must(t, err)
 	var got map[string]any

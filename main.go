@@ -15,16 +15,14 @@ import (
 )
 
 const usage = `Usage:
-  ci [options]                        queue the checks in ci.yaml for HEAD and print the run ID
-  ci wait [ID]                        wait for a run, print its summary, and exit with its code
-  ci logs [ID] [--check NAME] [-f]    print the output of a run; -f follows it
+  ci [options]                        queue the checks in ci.yaml for HEAD and print "run ID queued"
+  ci wait ID                          wait for a run, print its summary, and exit with its code
+  ci logs ID [--check NAME] [-f]      print the output of a run; -f follows it
   ci list                             list queued, running, and recent runs
   ci cancel ID                        remove a run from the queue or stop it
   ci daemon start                     start the daemon, which other commands do on demand
   ci daemon stop [--force]            stop the daemon; --force stops the current run
   ci daemon restart [--force]         start the daemon again in this environment
-
-Without ID, wait and logs use the last run that was queued in this repository.
 
 Options:
   --check NAME    run only this check (repeatable)
@@ -220,19 +218,15 @@ func runSubcommand(name string, args []string) (int, error) {
 		}
 		args = flags.Args()[1:]
 	}
-	if name == "cancel" && id == 0 {
-		return exitUsage, seeHelp(errors.New("cancel needs the ID of a run"))
+	if syntax := map[string]string{
+		"wait": "ID", "logs": "ID [--check NAME] [-f]", "cancel": "ID",
+	}[name]; syntax != "" && id == 0 {
+		return exitUsage, fmt.Errorf("%w\nUsage: ci %s %s", seeHelp(fmt.Errorf("%s needs the ID of a run", name)), name, syntax)
 	}
 
 	req := request{Command: name, ID: id, Check: check, Follow: follow}
-	switch {
-	case name == "list":
+	if name == "list" {
 		req.Home, _ = os.UserHomeDir()
-	case id == 0:
-		var err error
-		if req.GitDir, err = clientTools().commonGitDir("."); err != nil {
-			return exitUsage, fmt.Errorf("cannot find the repository: %w (pass the ID of a run outside a repository)", err)
-		}
 	}
 	s, err := openStore()
 	if err != nil {

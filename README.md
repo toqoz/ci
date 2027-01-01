@@ -125,28 +125,42 @@ Checks share the working tree, so checks that run at the same time must not writ
 ci
 ```
 
-`ci` queues the checks for the commit that `HEAD` points to, prints the ID of the run, and exits. You can then edit files, switch branches, or close the terminal.
+`ci` queues the checks for the commit that `HEAD` points to, prints one line with the ID of the run, and exits:
+
+```
+run 1 queued
+```
+
+You can then edit files, switch branches, or close the terminal.
 It refuses if the working tree has uncommitted or untracked changes, because the run would not contain them. Ignored files do not count.
 
 To wait for the result:
 
 ```sh
-ci wait
+ci wait 1
 ```
+
+In a script:
+
+```sh
+id=$(ci | cut -d' ' -f2) && ci wait "$id"
+```
+
+The line always has this form, whether standard output is a terminal or not, and the ID is always the second word.
+If `ci` cannot queue the run, the ID is empty, and `ci wait` exits with 2.
 
 | Command | Meaning |
 | --- | --- |
-| `ci [options]` | Queue a run and print its ID. |
-| `ci wait [ID]` | Wait until the run finishes, print the summary, and exit with the exit code of the run. |
-| `ci logs [ID] [--check NAME] [-f]` | Print the output of all checks, or of one. With `-f`, follow it until the checks finish. |
+| `ci [options]` | Queue a run and print `run ID queued`. |
+| `ci wait ID` | Wait until the run finishes, print the summary, and exit with the exit code of the run. |
+| `ci logs ID [--check NAME] [-f]` | Print the output of all checks, or of one. With `-f`, follow it until the checks finish. |
 | `ci list` | List the queued and running runs and the 20 that finished last, in the order in which they were queued. |
 | `ci cancel ID` | Remove a run from the queue, or stop it if it is running. |
 | `ci daemon start` | Start the daemon. Other commands do this on demand. See [The daemon](#the-daemon). |
 | `ci daemon stop [--force]` | Stop the daemon. |
 | `ci daemon restart [--force]` | Start the daemon again, with this version of `ci` and in this environment. |
 
-Without `ID`, `ci wait` and `ci logs` use the run that was queued last in the current repository, even if that happened in another working tree of it.
-To be sure that you wait for the run you queued, pass the ID: `id=$(ci) && ci wait "$id"`.
+`ci wait`, `ci logs`, and `ci cancel` always need the ID. Several working trees and shells can queue runs at the same time, so `ci` does not guess which one you mean. `ci list` shows the IDs.
 
 Without `--config`, `ci` reads `ci.yaml` in the root of the git repository, even if you run it in a subdirectory that has its own `ci.yaml`.
 It reads the file from the commit and reports errors before it queues the run.
@@ -347,7 +361,7 @@ After you change `go.mod` or `go.sum`, update `vendorHash` in `flake.nix`:
 To run every check in this repository's own `ci.yaml`:
 
 ```sh
-go run . && go run . wait
+id=$(go run . | cut -d' ' -f2) && go run . wait "$id"
 ```
 
 ## License

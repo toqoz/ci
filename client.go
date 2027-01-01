@@ -40,13 +40,11 @@ type request struct {
 	// Force stops the daemon even if there are runs in the queue.
 	Force bool `json:"force,omitempty"`
 	// Restart is true if the client starts another daemon afterwards.
-	Restart bool `json:"restart,omitempty"`
-	ID      int  `json:"id,omitempty"`
-	// GitDir is the current repository. It replaces a missing ID.
-	GitDir string `json:"git_dir,omitempty"`
-	Check  string `json:"check,omitempty"`
-	Follow bool   `json:"follow,omitempty"`
-	Home   string `json:"home,omitempty"`
+	Restart bool   `json:"restart,omitempty"`
+	ID      int    `json:"id,omitempty"`
+	Check   string `json:"check,omitempty"`
+	Follow  bool   `json:"follow,omitempty"`
+	Home    string `json:"home,omitempty"`
 
 	// Run is the run to queue, with the environment Env.
 	Run *runRecord `json:"run,omitempty"`
@@ -55,8 +53,6 @@ type request struct {
 
 // response is a part of the answer. The last one has Exit or Retry.
 type response struct {
-	// ID is the run that the daemon chose for the request.
-	ID     int    `json:"id,omitempty"`
 	Stdout []byte `json:"stdout,omitempty"`
 	Stderr []byte `json:"stderr,omitempty"`
 	Exit   *int   `json:"exit,omitempty"`
@@ -152,9 +148,6 @@ func (p *printer) exchange(conn net.Conn, req *request) (response, error) {
 		var part response
 		if err := decoder.Decode(&part); err != nil {
 			return response{}, err
-		}
-		if part.ID != 0 {
-			req.ID = part.ID
 		}
 		stderr.Write(part.Stderr)
 		if !p.streams {

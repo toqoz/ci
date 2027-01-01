@@ -72,7 +72,7 @@ func TestQueuesRunAlthoughDirectoryCannotBeSynced(t *testing.T) {
 			stdout += string(part.Stdout)
 			stderr += string(part.Stderr)
 		}
-		assert.OK(t, stdout == "1\n")
+		assert.OK(t, stdout == "run 1 queued\n")
 		assert.OK(t, stderr == "ci: run 1 is in the queue, but it could be lost in a power failure: disk failure\n" || stderr == "")
 	}
 	assert.OK(t, len(d.wake) == 1)

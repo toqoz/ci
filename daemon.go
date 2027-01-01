@@ -464,7 +464,8 @@ func (d *daemon) answer(ctx context.Context, req request, out reply) (int, error
 			return exitFailed, fmt.Errorf("cannot queue the run: %w", err)
 		}
 		d.wakeUp()
-		fmt.Fprintln(out, req.Run.ID)
+		// Scripts read the ID from the second word, so this line must not change.
+		fmt.Fprintf(out, "run %d queued\n", req.Run.ID)
 		return exitOK, nil
 	}
 	if req.Command == "list" {
@@ -473,15 +474,11 @@ func (d *daemon) answer(ctx context.Context, req request, out reply) (int, error
 	if req.Command == "cancel" {
 		return d.cancel(req.ID, req.Retried, out)
 	}
-	r, err := d.find(req)
+	r, err := d.find(req.ID)
 	if err != nil {
 		return exitUsage, err
 	}
 	defer d.release(r.ID)
-	// If the client has to ask again, it must get the same run.
-	if err := out.encoder.Encode(response{ID: r.ID}); err != nil {
-		return exitFailed, err
-	}
 	switch req.Command {
 	case "wait":
 		return d.wait(ctx, r, out)
