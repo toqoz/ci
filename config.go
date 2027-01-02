@@ -19,22 +19,17 @@ import (
 const configName = "ci.yaml"
 
 type config struct {
-	Groups map[text]group `yaml:"groups"`
-	Checks []check        `yaml:"checks"`
+	Pools  map[text]pool `yaml:"pools"`
+	Checks []check       `yaml:"checks"`
 
-	// groupLines has the line of each group in the config file.
-	groupLines map[text]int
-}
-
-// group limits how many of the checks that name it run at the same time.
-type group struct {
-	Concurrency *count `yaml:"concurrency"`
+	// poolLines has the line of each pool in the config file.
+	poolLines map[text]int
 }
 
 type check struct {
 	Name located `yaml:"name"`
-	// Group is the zero value if the check is not in a group.
-	Group   located `yaml:"group"`
+	// Use has the pools of which the check needs a slot.
+	Use     uses    `yaml:"use"`
 	Signoff *toggle `yaml:"signoff"`
 	Steps   []step  `yaml:"steps"`
 }
@@ -305,17 +300,17 @@ func decode(data []byte, c *config) error {
 	var mismatch *yaml.TypeError
 	if errors.As(err, &mismatch) {
 		// The rest of the message names a Go type.
-		message, _, _ := strings.Cut(mismatch.Errors[0], " in type ")
-		return errors.New(message)
+		message, goType, _ := strings.Cut(mismatch.Errors[0], " in type ")
+		return explainOldKey(message, goType)
 	}
 	if err != nil {
 		return err
 	}
-	c.groupLines = map[text]int{}
-	if _, groups := findKey(root.Content[0], "groups"); groups != nil {
-		for name := range c.Groups {
-			if key, _ := findKey(groups, string(name)); key != nil {
-				c.groupLines[name] = key.Line
+	c.poolLines = map[text]int{}
+	if _, pools := findKey(root.Content[0], "pools"); pools != nil {
+		for name := range c.Pools {
+			if key, _ := findKey(pools, string(name)); key != nil {
+				c.poolLines[name] = key.Line
 			}
 		}
 	}
@@ -403,20 +398,11 @@ func (c *config) validate() error {
 	if len(c.Checks) == 0 {
 		return errors.New("at least one check is required")
 	}
-	groups := slices.SortedFunc(maps.Keys(c.Groups), func(a, b text) int {
-		return c.groupLines[a] - c.groupLines[b]
+	pools := slices.SortedFunc(maps.Keys(c.Pools), func(a, b text) int {
+		return c.poolLines[a] - c.poolLines[b]
 	})
-	for _, name := range groups {
-		if strings.TrimSpace(string(name)) == "" {
-			return fmt.Errorf("line %d: a group name must not be empty", c.groupLines[name])
-		}
-		limit := c.Groups[name].Concurrency
-		if limit == nil {
-			return fmt.Errorf("line %d: group %q: concurrency is required", c.groupLines[name], name)
-		}
-		if *limit < 1 {
-			return fmt.Errorf("line %d: group %q: concurrency must be at least 1", c.groupLines[name], name)
-		}
+	if err := c.validatePools(pools); err != nil {
+		return err
 	}
 	var names []text
 	used := map[text]bool{}
@@ -429,19 +415,16 @@ func (c *config) validate() error {
 			return fmt.Errorf("line %d: check %q: another check has the same name", check.Name.line, name)
 		}
 		names = append(names, name)
-		if check.Group != (located{}) {
-			if _, ok := c.Groups[check.Group.text]; !ok {
-				return fmt.Errorf("line %d: check %q: group %q is not defined", check.Group.line, name, check.Group.text)
-			}
-			used[check.Group.text] = true
+		if err := c.validateUse(name, check.Use, used); err != nil {
+			return err
 		}
 		if err := validateSteps(check.Steps); err != nil {
 			return fmt.Errorf("check %q: %w", name, err)
 		}
 	}
-	for _, name := range groups {
+	for _, name := range pools {
 		if !used[name] {
-			return fmt.Errorf("line %d: group %q: no check uses this group", c.groupLines[name], name)
+			return fmt.Errorf("line %d: pool %q: no check uses this pool", c.poolLines[name], name)
 		}
 	}
 	return nil

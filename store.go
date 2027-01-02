@@ -104,10 +104,12 @@ func (s commitStatus) sameTarget(other commitStatus) bool {
 type checkRecord struct {
 	Name string `json:"name"`
 	// Log is the name of the log file in the directory of the run.
-	Log     string       `json:"log"`
-	Status  status       `json:"status"`
-	Seconds float64      `json:"seconds"`
-	Steps   []stepRecord `json:"steps"`
+	Log     string  `json:"log"`
+	Status  status  `json:"status"`
+	Seconds float64 `json:"seconds"`
+	// Slots has the slot of each pool, once the check has started.
+	Slots map[string]string `json:"slots,omitempty"`
+	Steps []stepRecord      `json:"steps"`
 }
 
 type stepRecord struct {

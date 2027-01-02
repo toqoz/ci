@@ -44,7 +44,9 @@ func (r result) outcome() string {
 
 // checkResult has a result for every selected step of a check, in config order.
 type checkResult struct {
-	check   check
+	check check
+	// slots has the slots that the check has taken. It is empty until it starts.
+	slots   []takenSlot
 	steps   []result
 	elapsed time.Duration
 }
@@ -101,7 +103,7 @@ type runner struct {
 	dir      string
 	env      []string
 	launcher launcher
-	groups   map[text]group
+	pools    map[text]pool
 	failFast bool
 	signals  <-chan os.Signal
 	// logs has the path of the log file of each check.
@@ -117,8 +119,8 @@ type runner struct {
 	report
 }
 
-func newRunner(checks []check, groups map[text]group, dir string, env []string) *runner {
-	r := &runner{dir: dir, env: env, groups: groups, abort: make(chan struct{})}
+func newRunner(checks []check, pools map[text]pool, dir string, env []string) *runner {
+	r := &runner{dir: dir, env: env, pools: pools, abort: make(chan struct{})}
 	for _, c := range checks {
 		steps := make([]result, len(c.Steps))
 		for i, s := range c.Steps {

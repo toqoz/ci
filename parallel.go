@@ -9,7 +9,7 @@ import (
 )
 
 // activeCheck is a check that has started and not finished. It occupies a slot
-// of its group.
+// of each pool that it uses.
 type activeCheck struct {
 	*checkResult
 	index   int
@@ -38,7 +38,7 @@ type event struct {
 	finished bool
 }
 
-// run runs the checks at the same time, within the limits of their groups. It
+// run runs the checks at the same time, within the limits of their pools. It
 // starts them in order. Each check writes to its own log while it runs. Only
 // this goroutine changes r.
 func (r *runner) run() {
@@ -109,8 +109,9 @@ func (r *runner) run() {
 			r.changed(active)
 			continue
 		}
-		if i := r.nextCheck(started, active); i >= 0 && !r.stopping() {
+		if i, taken := r.nextCheck(started, active); i >= 0 && !r.stopping() {
 			started[i] = true
+			r.checks[i].slots = taken
 			a := &activeCheck{checkResult: &r.checks[i], index: i, started: time.Now()}
 			// Appending keeps the lines of ci and those of background processes
 			// from overwriting each other.
@@ -131,24 +132,28 @@ func (r *runner) run() {
 	r.elapsed = time.Since(begin)
 }
 
-// nextCheck returns the index of the first check that has not started and whose
-// group has a free slot, or -1.
-func (r *runner) nextCheck(started []bool, active []*activeCheck) int {
-	busy := map[text]int{}
-	for _, a := range active {
-		busy[a.check.Group.text]++
-	}
+// nextCheck returns the index of the first check that has not started and that
+// finds a free slot in each of its pools, and these slots. The index is -1 if
+// there is no such check.
+func (r *runner) nextCheck(started []bool, active []*activeCheck) (int, []takenSlot) {
 	for i, c := range r.checks {
 		if started[i] {
 			continue
 		}
-		// A check without a group has no limit.
-		g, limited := r.groups[c.check.Group.text]
-		if !limited || busy[c.check.Group.text] < int(*g.Concurrency) {
-			return i
+		if taken, ok := r.takeSlots(c.check, active); ok {
+			return i, taken
 		}
 	}
-	return -1
+	return -1, nil
+}
+
+// env returns the environment of the steps, before their own variables.
+func (c *checkResult) env(base []string) []string {
+	env := slices.Clip(base)
+	for _, s := range c.slots {
+		env = append(env, slotVariable(s.pool)+"="+s.value)
+	}
+	return env
 }
 
 // startJob starts the next step of a. The step reports to events.
@@ -161,7 +166,7 @@ func (r *runner) startJob(a *activeCheck, events chan<- event) {
 		j.process = &process{step: s, started: time.Now(), err: a.logErr}
 	} else {
 		fmt.Fprint(a.log, a.header(a.next))
-		j.process = startStep(s, r.dir, r.env, r.launcher, a.log, r.store)
+		j.process = startStep(s, r.dir, a.env(r.env), r.launcher, a.log, r.store)
 	}
 	if j.err != nil {
 		// Report this before another check can start.

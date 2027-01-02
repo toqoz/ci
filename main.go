@@ -281,8 +281,8 @@ func printChecks(checks []check) error {
 	out := &stdout{}
 	for _, c := range checks {
 		fmt.Fprint(out, c.Name.text)
-		if c.Group != (located{}) {
-			fmt.Fprintf(out, " (group: %s)", c.Group.text)
+		if len(c.Use) > 0 {
+			fmt.Fprintf(out, " (use: %s)", c.Use)
 		}
 		fmt.Fprintln(out)
 		for _, s := range c.Steps {

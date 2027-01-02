@@ -21,7 +21,7 @@ import (
 // daemon prints and the fields that it needs, and not only if the format of the
 // messages changes. Otherwise, a daemon of an older version answers a new client
 // in the old way until it is replaced.
-const protocol = 2
+const protocol = 3
 
 // daemonCommand is the argument with which ci starts itself as the daemon.
 const daemonCommand = "__daemon"
@@ -57,6 +57,7 @@ type daemon struct {
 	busy bool
 	// successor is the program that replaces this daemon after the current run.
 	successor, successorVersion string
+	successorProtocol           int
 	// failures has the reasons why programs could not start as a successor, by
 	// their version.
 	failures map[string]error
@@ -76,6 +77,10 @@ var errStopped = errors.New("the daemon was stopped before the run finished; any
 
 // errProgramChanged is the reason if the program of a client is not there anymore.
 var errProgramChanged = errors.New("its program file has changed or is gone since it started")
+
+// errQueueNotEmpty is the answer to a client with another protocol while there
+// are runs that have not finished.
+var errQueueNotEmpty = errors.New("the daemon has another version of ci, which has to finish its runs first; use that version, or run the command again when no run is active or in the queue")
 
 // exitTimeout is the time in which a daemon has to exit after the run that it
 // has to stop.
@@ -295,17 +300,36 @@ func (d *daemon) replace() bool {
 	d.mu.Lock()
 	exe, version := d.successor, d.successorVersion
 	d.successor = ""
-	d.mu.Unlock()
-	if exe == "" || fileVersion(exe) != version {
+	if exe == "" || fileVersion(exe) != version || d.checkQueue(d.successorProtocol) != nil {
+		d.mu.Unlock()
 		return false
 	}
+	// No run may enter the queue after the check.
+	d.closed = true
+	d.mu.Unlock()
 	err := d.handOver(exe, version)
 	if err != nil {
 		d.mu.Lock()
+		d.closed = false
 		d.failures[version] = err
 		d.mu.Unlock()
 	}
 	return err == nil
+}
+
+// checkQueue returns an error if a program with another protocol cannot replace
+// a daemon because there are runs that have not finished. It might not be able to
+// read their config files. The daemon calls it with the lock. Clients call it as
+// well, because a daemon of an older version does not.
+func (s *store) checkQueue(other int) error {
+	if other == protocol {
+		return nil
+	}
+	runs, err := s.all()
+	if err == nil && slices.ContainsFunc(runs, func(r *runRecord) bool { return r.State != finished }) {
+		err = errQueueNotEmpty
+	}
+	return err
 }
 
 // handOver starts another daemon and lets it take the lock and the socket. It
@@ -389,7 +413,7 @@ func (d *daemon) serve(conn net.Conn) {
 	out := reply{encoder: json.NewEncoder(conn)}
 	if req.Command == "stop" {
 		code := exitOK
-		if err := d.stop(req.Restart, req.Force); err != nil {
+		if err := d.stop(req); err != nil {
 			code = exitFailed
 			out.complain("%v", err)
 		}
@@ -397,6 +421,11 @@ func (d *daemon) serve(conn net.Conn) {
 		if code == exitOK {
 			io.Copy(io.Discard, conn) // Keep the connection until the daemon exits.
 		}
+		return
+	}
+	if req.Command == "hello" {
+		code := exitOK
+		out.encoder.Encode(response{Protocol: protocol, Exit: &code})
 		return
 	}
 	d.countWaiting(1)
@@ -441,17 +470,22 @@ func (d *daemon) countWaiting(change int) {
 // stop makes the daemon exit. Without force, it refuses if there are runs that
 // have not finished. With force, it stops the current run and leaves the others
 // in the queue.
-func (d *daemon) stop(restart, force bool) error {
+func (d *daemon) stop(req request) error {
 	return d.locked(func() error {
 		runs, err := d.all()
 		if err != nil {
 			return err
 		}
 		i := slices.IndexFunc(runs, func(r *runRecord) bool { return r.State != finished })
-		if i >= 0 && !force {
+		if i >= 0 && !req.Force {
 			return fmt.Errorf("run %d is %s; wait for it, cancel it, or use --force to stop it", runs[i].ID, runs[i].State)
 		}
-		d.stopping, d.restarting, d.closing = true, restart, true
+		if req.Restart {
+			if err := d.checkQueue(req.Protocol); err != nil {
+				return err
+			}
+		}
+		d.stopping, d.restarting, d.closing = true, req.Restart, true
 		select {
 		case d.quit <- syscall.SIGTERM:
 		default: // There is a signal already.
@@ -461,9 +495,12 @@ func (d *daemon) stop(restart, force bool) error {
 }
 
 // considerReplacement lets the program of a client replace the daemon if it is
-// another version. It returns true if the client has to try again: because the
-// replacement takes place now, or because this daemon does not understand it.
-// Otherwise the current run finishes first, and this daemon answers meanwhile.
+// another version. It returns true if the client has to try again, because the
+// replacement takes place now. Otherwise the current run finishes first, and this
+// daemon answers meanwhile.
+//
+// A program with another protocol can replace the daemon only if all runs have
+// finished. Until then, the client gets an error.
 //
 // A client asks for a replacement only once. Otherwise, two clients that wait
 // with different versions would replace the daemon of each other forever.
@@ -487,7 +524,10 @@ func (d *daemon) considerReplacement(req request) (retry bool, err error) {
 	if reason != nil {
 		return false, fmt.Errorf("the daemon has another version, and this command cannot replace it: %w; run the command again with the current ci", reason)
 	}
-	d.successor, d.successorVersion = req.Exe, req.Version
+	if err := d.checkQueue(req.Protocol); err != nil {
+		return false, err
+	}
+	d.successor, d.successorVersion, d.successorProtocol = req.Exe, req.Version, req.Protocol
 	if d.busy {
 		return !understood, nil
 	}

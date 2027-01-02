@@ -514,8 +514,8 @@ checks:
 func TestSelect(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, `
-groups:
-  slow: {concurrency: 1}
+pools:
+  slow: {slots: 1}
 checks:
   - name: Style
     signoff: false
@@ -523,7 +523,7 @@ checks:
       - name: Lint
         run: 'true'
   - name: Web
-    group: slow
+    use: slow
     steps:
       - name: Unit
         run: 'true'
@@ -536,7 +536,7 @@ checks:
 `)
 	const (
 		style  = "Style\n  Lint\n      true\n"
-		web    = "Web (group: slow)\n"
+		web    = "Web (use: slow)\n"
 		unit   = "  Unit\n      true\n"
 		slow   = "  Unit slow\n      [\"true\" \"a b\"]\n"
 		server = "Server\n" + unit
@@ -594,10 +594,10 @@ func TestInvalidCommandLine(t *testing.T) {
 func TestInvalidConfig(t *testing.T) {
 	t.Parallel()
 	const (
-		check   = "checks:\n  - name: G\n"
-		valid   = check + "    steps:\n      - name: A\n        run: ls\n"
-		grouped = valid + "    group: g\ngroups:\n  g: "
-		key     = "        " // Indentation of another key in step A.
+		check  = "checks:\n  - name: G\n"
+		valid  = check + "    steps:\n      - name: A\n        run: ls\n"
+		pooled = valid + "    use: g\npools:\n  g: "
+		key    = "        " // Indentation of another key in step A.
 	)
 	for config, want := range map[string]string{
 		"":                              "at least one check is required",
@@ -661,44 +661,61 @@ func TestInvalidConfig(t *testing.T) {
 		valid + "  - {name: g, steps: [{name: B, run: ls}]}\n": `line 6: check "g": another check has the same name`,
 
 		// The library does not see that an alias repeats a key.
-		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
-			"groups:\n  g: {concurrency: 1}\n  *g : {concurrency: 2}\n": `line 7: mapping key "g" already defined at line 6`,
-		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
-			"groups:\n  *g : {concurrency: 2}\n  g: {concurrency: 1}\n": `line 7: mapping key "g" already defined at line 6`,
+		"checks:\n  - name: G\n    use: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"pools:\n  g: {slots: 1}\n  *g : {slots: 2}\n": `line 7: mapping key "g" already defined at line 6`,
+		"checks:\n  - name: G\n    use: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"pools:\n  *g : {slots: 2}\n  g: {slots: 1}\n": `line 7: mapping key "g" already defined at line 6`,
 		oneStep("&n A", "run: ls\nenv:\n  *n : a\n  A: b"): `line 8: mapping key "A" already defined at line 7`,
 		oneStep("&n run", "run: ls\n*n : pwd"):             `line 6: mapping key "run" already defined at line 5`,
-		"checks:\n  - name: G\n    group: &g g\n    steps: [{name: A, run: ls}]\n" +
-			"groups:\n  *g : {}\n": `line 3: group "g": concurrency is required`,
+		"checks:\n  - name: G\n    use: &g g\n    steps: [{name: A, run: ls}]\n" +
+			"pools:\n  *g : {}\n": `line 3: pool "g": slots is required`,
 
 		// The library reports these without a line.
 		valid + "    signoff: !!bool 1\n":       `ci.yaml: line 6: "1" does not fit the tag !!bool`,
-		grouped + "{concurrency: !!int 2.5}\n":  `ci.yaml: line 8: "2.5" does not fit the tag !!int`,
-		grouped + "!!int x\n":                   `ci.yaml: line 8: "x" does not fit the tag !!int`,
+		pooled + "{slots: !!int 2.5}\n":         `ci.yaml: line 8: "2.5" does not fit the tag !!int`,
+		pooled + "!!int x\n":                    `ci.yaml: line 8: "x" does not fit the tag !!int`,
 		valid + key + "timeout: !!float soon\n": `ci.yaml: line 6: "soon" does not fit the tag !!float`,
-		grouped + "{concurrency: !!int 1e3}\n":  "ci.yaml: line 8: ",
+		pooled + "{slots: !!int 1e3}\n":         "ci.yaml: line 8: ",
 
-		valid + "    parallel: 2\n":                            "line 6: field parallel not found",
-		valid + "    signoff: 1\n":                             `line 6: expected true or false, not "1"`,
-		valid + "    signoff: yes\n":                           `line 6: expected true or false, not "yes"`,
-		valid + "    signoff:\n":                               "line 6: a value is missing or null",
-		valid + "    group: [a]\n":                             "line 6: expected a string",
-		valid + "    group: a\n":                               `line 6: check "G": group "a" is not defined`,
-		valid + "    group: ''\n":                              `line 6: check "G": group "" is not defined`,
-		grouped + "{}\n":                                       `line 8: group "g": concurrency is required`,
-		grouped + "{concurrency: 0}\n":                         `line 8: group "g": concurrency must be at least 1`,
-		grouped + "{concurrency: -2}\n":                        `line 8: group "g": concurrency must be at least 1`,
-		grouped + "{concurrency: 2.5}\n":                       `line 8: expected an integer, not "2.5"`,
-		grouped + "{concurrency: '2'}\n":                       `line 8: expected an integer, not "2"`,
-		grouped + "{concurrency:}\n":                           "a value is missing or null",
-		grouped + "{limit: 1}\n":                               "field limit not found",
-		grouped + "1\n":                                        "cannot unmarshal",
-		grouped + "{concurrency: 1}\n  h: {concurrency: 1}\n":  `line 9: group "h": no check uses this group`,
-		grouped + "{concurrency: 1}\n  g: {concurrency: 1}\n":  `mapping key "g" already defined at line 8`,
-		grouped + "{concurrency: 1}\n  '': {concurrency: 1}\n": "line 9: a group name must not be empty",
-		valid + "groups:\n  g: {concurrency: 1}\n":             `line 7: group "g": no check uses this group`,
-		valid + "groups: &a {g: {concurrency: 1}}\n":           `line 6: group "g": no check uses this group`,
-		"groups:\n  <<: {g: {concurrency: 1}}\n" + valid:       `line 2: group "g": no check uses this group`,
-		"groups:\n  - name: G\n    steps: []\n":                "line 2: cannot unmarshal",
+		valid + "    parallel: 2\n":               "line 6: field parallel not found",
+		valid + "    signoff: 1\n":                `line 6: expected true or false, not "1"`,
+		valid + "    signoff: yes\n":              `line 6: expected true or false, not "yes"`,
+		valid + "    signoff:\n":                  "line 6: a value is missing or null",
+		valid + "    use: a\n":                    `line 6: check "G": pool "a" is not defined`,
+		valid + "    use: ''\n":                   `line 6: check "G": pool "" is not defined`,
+		pooled + "{}\n":                           `line 8: pool "g": slots is required`,
+		pooled + "{slots: 0}\n":                   `line 8: slots must be at least 1`,
+		pooled + "{slots: -2}\n":                  `line 8: slots must be at least 1`,
+		pooled + "{slots: 2.5}\n":                 `line 8: slots must be an integer or a list of names, not "2.5"`,
+		pooled + "{slots: '2'}\n":                 `line 8: slots must be an integer or a list of names, not "2"`,
+		pooled + "{slots:}\n":                     "a value is missing or null",
+		pooled + "{limit: 1}\n":                   "field limit not found",
+		pooled + "1\n":                            "cannot unmarshal",
+		pooled + "{slots: 1}\n  h: {slots: 1}\n":  `line 9: pool "h": no check uses this pool`,
+		pooled + "{slots: 1}\n  g: {slots: 1}\n":  `mapping key "g" already defined at line 8`,
+		pooled + "{slots: 1}\n  '': {slots: 1}\n": `line 9: pool "": a name can only have a-z, 0-9, - and _`,
+		valid + "pools:\n  g: {slots: 1}\n":       `line 7: pool "g": no check uses this pool`,
+		valid + "pools: &a {g: {slots: 1}}\n":     `line 6: pool "g": no check uses this pool`,
+		"pools:\n  <<: {g: {slots: 1}}\n" + valid: `line 2: pool "g": no check uses this pool`,
+		"pools:\n  - name: G\n    steps: []\n":    "line 2: cannot unmarshal",
+
+		pooled + "{slots: []}\n":                             "line 8: at least one slot is required",
+		pooled + "{slots: {a: b}}\n":                         "line 8: slots must be an integer or a list of names",
+		pooled + "{slots: [1]}\n":                            "line 8: slots must be an integer or a list of names",
+		pooled + "{slots: ['a b']}\n":                        `line 8: pool "g": slot "a b": a name can only have letters, digits, ., - and _`,
+		pooled + "{slots: [a, b, a]}\n":                      `line 8: pool "g": slot "a" is already in pool "g"`,
+		pooled + "{slots: 1, kind: x}\n":                     "line 8: field kind not found\n",
+		valid + "    use: []\n":                              "line 6: use must name at least one pool",
+		valid + "    use: {a: b}\n":                          "line 6: expected a string",
+		valid + "    use: [g, g]\npools:\n  g: {slots: 1}\n": `line 6: check "G": pool "g" appears twice`,
+		valid + "    use: [a-b, a_b]\npools:\n  a-b: {slots: 1}\n  a_b: {slots: 1}\n": `line 9: pool "a_b": pool "a-b" has the same variable, CI_SLOT_A_B`,
+		valid + "    use: [a, b]\npools:\n  a: {slots: [x]}\n  b: {slots: [x]}\n":     `line 9: pool "b": slot "x" is already in pool "a"`,
+		valid + "    use: A\npools:\n  A: {slots: 1}\n":                               `line 8: pool "A": a name can only have a-z, 0-9, - and _`,
+
+		// The keys of earlier versions.
+		"groups:\n  g: {concurrency: 1}\n" + valid: "ci.yaml: line 1: field groups not found (use pools instead, with slots for concurrency)\n",
+		"pools:\n  g: {concurrency: 1}\n" + valid:  "ci.yaml: line 2: field concurrency not found (use slots instead)\n",
+		valid + "    group: g\n":                   "ci.yaml: line 6: field group not found (use the key use instead)\n",
 
 		valid + "---\n" + valid: "only one YAML document is allowed",
 	} {
@@ -743,7 +760,7 @@ checks:
       - name: fmt
         run: go vet ./...
   - name: test
-    group: &heavy heavy
+    use: &heavy heavy
     signoff: false
     steps:
       - name: unit
@@ -760,17 +777,17 @@ checks:
         env:
           <<: *env
           NUMBER: "1"
-groups:
-  *heavy : {concurrency: 2}
+pools:
+  *heavy : {slots: 2}
 `), 0o644))
 	c, err := loadConfig(path)
 	must(t, err)
 	assert.Require(t, len(c.Checks) == 2)
 	lint, test := c.Checks[0], c.Checks[1]
-	assert.OK(t, lint.Name.text == "lint" && lint.Group.text == "" && lint.signsOff() && len(lint.Steps) == 1)
+	assert.OK(t, lint.Name.text == "lint" && lint.Use == nil && lint.signsOff() && len(lint.Steps) == 1)
 	assert.OK(t, lint.Steps[0].Run.script == "go vet ./...")
 	assert.OK(t, lint.Steps[0].Timeout.limit == 0)
-	assert.Require(t, test.Name.text == "test" && test.Group.text == "heavy" && !test.signsOff() && len(test.Steps) == 2)
+	assert.Require(t, test.Name.text == "test" && test.Use.String() == "heavy" && !test.signsOff() && len(test.Steps) == 2)
 	unit, other := test.Steps[0], test.Steps[1]
 	assert.OK(t, unit.Run.script == "one\ntwo\n")
 	assert.OK(t, unit.Timeout.limit == 1500*time.Millisecond)
@@ -778,7 +795,7 @@ groups:
 	assert.OK(t, other.Cwd == "sub")
 	assert.OK(t, other.Timeout.limit == 20*time.Minute)
 	assert.OK(t, maps.Equal(other.Env, map[text]text{"FOO": "bar", "NUMBER": "1"}))
-	assert.OK(t, len(c.Groups) == 1 && *c.Groups["heavy"].Concurrency == 2)
+	assert.OK(t, len(c.Pools) == 1 && c.Pools["heavy"].Slots.count == 2)
 }
 
 const signoffSteps = `

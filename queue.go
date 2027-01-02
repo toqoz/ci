@@ -138,6 +138,12 @@ func logNames(checks []check) []string {
 // check is running.
 func (c checkResult) record(log string, active *activeCheck) checkRecord {
 	rec := checkRecord{Name: string(c.check.Name.text), Log: log, Status: c.status(), Seconds: c.elapsed.Seconds()}
+	for _, s := range c.slots {
+		if rec.Slots == nil {
+			rec.Slots = map[string]string{}
+		}
+		rec.Slots[string(s.pool)] = s.value
+	}
 	for _, s := range c.steps {
 		rec.Steps = append(rec.Steps, stepRecord{string(s.step.Name), s.status, s.elapsed.Seconds(), s.detail})
 	}
@@ -330,7 +336,7 @@ func (s *store) perform(ctx context.Context, r *runRecord, signals <-chan os.Sig
 	if err != nil {
 		return 0, err
 	}
-	run := newRunner(checks, conf.Groups, filepath.Join(tree, filepath.Dir(r.Config)), t.env)
+	run := newRunner(checks, conf.Pools, filepath.Join(tree, filepath.Dir(r.Config)), t.env)
 	run.launcher = t.launcher
 	run.failFast = r.FailFast
 	run.signals = signals
